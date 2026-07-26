@@ -39,8 +39,15 @@ from blogbrief.errors import MigrationError
 config = context.config
 
 # Interpret the config file for Python logging. This line sets up loggers.
+#
+# `disable_existing_loggers=False` is load-bearing, not cosmetic: migrations
+# are applied *inside* a running process (`db.migrations.upgrade_to_head`,
+# spec 11.1 step 6), and `fileConfig`'s default would disable every logger
+# that already exists but is not named in `alembic.ini` -- which is all of
+# `blogbrief.*`. Without this, everything logged after the migration step
+# (the entire pipeline, spec 16) would silently vanish.
 if config.config_file_name is not None:
-    fileConfig(config.config_file_name)
+    fileConfig(config.config_file_name, disable_existing_loggers=False)
 
 target_metadata = Base.metadata
 

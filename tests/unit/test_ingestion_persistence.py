@@ -1,0 +1,264 @@
+"""Unit tests for `blogbrief.ingestion.persistence` (spec 11.5).
+
+The idempotency cases are the point: spec 11.5 makes the `articles` table
+the resumption boundary, so a second run over the same BlogWatcher data must
+neither duplicate rows nor undo work a previous run recorded on them.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from datetime import UTC, datetime
+from pathlib import Path
+
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
+
+from blogbrief import constants
+from blogbrief.config import Config
+from blogbrief.db.models import Article as ArticleRow
+from blogbrief.db.models import Run
+from blogbrief.db.repositories import upsert_sources
+from blogbrief.ingestion.discovery import Candidate
+from blogbrief.ingestion.persistence import persist_candidates
+from blogbrief.ingestion.runs import start_run
+from tests.conftest import make_config
+
+NOW = datetime(2026, 7, 25, 12, 0, tzinfo=UTC)
+
+
+def _config(tmp_path: Path) -> Config:
+    return make_config(
+        tmp_path,
+        sources=[
+            {"id": "alpha", "name": "Alpha", "url": "https://alpha.example/"},
+            {"id": "beta", "name": "Beta", "url": "https://beta.example/"},
+        ],
+    )
+
+
+def _candidate(
+    number: int,
+    *,
+    source_id: str = "alpha",
+    title: str = "A post",
+    published: datetime | None = None,
+) -> Candidate:
+    return Candidate(
+        source_id=source_id,
+        blogwatcher_article_id=number,
+        title=title,
+        original_url=f"https://alpha.example/post-{number}?utm_source=rss",
+        canonical_url=f"https://alpha.example/post-{number}",
+        published_at=published,
+        discovered_at=NOW,
+    )
+
+
+def _prepare(session: Session, config: Config) -> Run:
+    upsert_sources(session, config)
+    return start_run(session, config_hash="h")
+
+
+def test_candidates_are_inserted_as_discovered(
+    session_factory: Callable[[], Session], tmp_path: Path
+) -> None:
+    """Spec 11.5: candidates land in `articles` before any network or LLM
+    work, in the `discovered` state.
+    """
+    config = _config(tmp_path)
+    candidates = [_candidate(1, published=NOW), _candidate(2)]
+
+    with session_factory() as session:
+        run = _prepare(session, config)
+        result = persist_candidates(session, candidates, run=run, now=NOW)
+        session.commit()
+
+    assert result.inserted == 2
+    assert result.total == 2
+    assert len(set(result.article_ids)) == 2
+
+    with session_factory() as session:
+        rows = session.scalars(select(ArticleRow).order_by(ArticleRow.canonical_url)).all()
+        assert [row.canonical_url for row in rows] == [
+            "https://alpha.example/post-1",
+            "https://alpha.example/post-2",
+        ]
+        assert {row.status for row in rows} == {constants.ARTICLE_STATE_DISCOVERED}
+        assert {row.first_seen_run_id for row in rows} == {run.id}
+        assert {row.source_id for row in rows} == {"alpha"}
+        # The original (tracking-parameter-bearing) URL is kept alongside the
+        # canonical one (spec 9.2).
+        assert rows[0].original_url.endswith("?utm_source=rss")
+        assert rows[0].published_at == datetime(2026, 7, 25, 12, 0)
+        assert rows[0].published_at.tzinfo is None
+        assert rows[1].published_at is None
+        assert rows[0].fetch_attempts == 0
+
+
+def test_rerunning_the_same_candidates_creates_no_duplicates(
+    session_factory: Callable[[], Session], tmp_path: Path
+) -> None:
+    config = _config(tmp_path)
+    candidates = [_candidate(1), _candidate(2)]
+
+    with session_factory() as session:
+        run = _prepare(session, config)
+        first = persist_candidates(session, candidates, run=run, now=NOW)
+        session.commit()
+
+    with session_factory() as session:
+        second_run = start_run(session, config_hash="h")
+        second = persist_candidates(session, candidates, run=second_run, now=NOW)
+        session.commit()
+
+    assert second.inserted == 0
+    assert second.unchanged == 2
+    # The same rows come back, so downstream ID lists stay stable.
+    assert second.article_ids == first.article_ids
+
+    with session_factory() as session:
+        assert session.scalar(select(func.count()).select_from(ArticleRow)) == 2
+        rows = session.scalars(select(ArticleRow)).all()
+        # `first_seen_run_id` still names the run that discovered them.
+        assert {row.first_seen_run_id for row in rows} == {run.id}
+
+
+def test_a_reupsert_never_regresses_a_later_state(
+    session_factory: Callable[[], Session], tmp_path: Path
+) -> None:
+    """The documented judgement call: re-upserting an article that has moved
+    on (fetched, summarized, ...) must not reset it to `discovered` or wipe
+    its stored content.
+    """
+    config = _config(tmp_path)
+
+    with session_factory() as session:
+        run = _prepare(session, config)
+        persist_candidates(session, [_candidate(1)], run=run, now=NOW)
+        row = session.scalars(select(ArticleRow)).one()
+        row.status = constants.ARTICLE_STATE_SUMMARIZED
+        row.extracted_content = "the full article body"
+        row.content_hash = "abc123"
+        row.fetch_attempts = 2
+        session.commit()
+        original_id = row.id
+        original_discovered_at = row.discovered_at
+
+    with session_factory() as session:
+        later_run = start_run(session, config_hash="h")
+        persist_candidates(session, [_candidate(1)], run=later_run, now=NOW)
+        session.commit()
+
+    with session_factory() as session:
+        row = session.scalars(select(ArticleRow)).one()
+        assert row.id == original_id
+        assert row.status == constants.ARTICLE_STATE_SUMMARIZED
+        assert row.extracted_content == "the full article body"
+        assert row.content_hash == "abc123"
+        assert row.fetch_attempts == 2
+        assert row.first_seen_run_id == run.id
+        assert row.discovered_at == original_discovered_at
+
+
+def test_forced_candidates_do_not_clobber_state_either(
+    session_factory: Callable[[], Session], tmp_path: Path
+) -> None:
+    """`--force` re-admits a known article as a *candidate* (spec 11.4); it
+    is not a licence to discard stored work.
+    """
+    config = _config(tmp_path)
+
+    with session_factory() as session:
+        run = _prepare(session, config)
+        persist_candidates(session, [_candidate(1)], run=run, now=NOW)
+        row = session.scalars(select(ArticleRow)).one()
+        row.status = constants.ARTICLE_STATE_REPORTED
+        session.commit()
+
+    with session_factory() as session:
+        forced_run = start_run(session, config_hash="h")
+        result = persist_candidates(session, [_candidate(1)], run=forced_run, now=NOW)
+        session.commit()
+
+    # The article ID still comes back, so the forced run can reprocess it.
+    assert result.total == 1
+    with session_factory() as session:
+        assert session.scalars(select(ArticleRow)).one().status == (
+            constants.ARTICLE_STATE_REPORTED
+        )
+
+
+def test_descriptive_fields_are_refreshed_when_they_change(
+    session_factory: Callable[[], Session], tmp_path: Path
+) -> None:
+    config = _config(tmp_path)
+
+    with session_factory() as session:
+        run = _prepare(session, config)
+        persist_candidates(session, [_candidate(1, title="Old title")], run=run, now=NOW)
+        session.commit()
+
+    updated_at_before = None
+    with session_factory() as session:
+        updated_at_before = session.scalars(select(ArticleRow)).one().updated_at
+
+    later = datetime(2026, 7, 26, 12, 0, tzinfo=UTC)
+    with session_factory() as session:
+        run2 = start_run(session, config_hash="h")
+        result = persist_candidates(
+            session,
+            [_candidate(1, title="Corrected title", published=NOW)],
+            run=run2,
+            now=later,
+        )
+        session.commit()
+
+    assert result.updated == 1
+    assert result.inserted == 0
+
+    with session_factory() as session:
+        row = session.scalars(select(ArticleRow)).one()
+        assert row.title == "Corrected title"
+        assert row.published_at == datetime(2026, 7, 25, 12, 0)
+        assert row.updated_at == datetime(2026, 7, 26, 12, 0)
+        assert row.updated_at != updated_at_before
+
+
+def test_a_lost_publication_date_does_not_erase_a_stored_one(
+    session_factory: Callable[[], Session], tmp_path: Path
+) -> None:
+    """A source re-add wipes BlogWatcher's articles (spec 8.4); the
+    re-discovered row may come back without its publication date.
+    """
+    config = _config(tmp_path)
+
+    with session_factory() as session:
+        run = _prepare(session, config)
+        persist_candidates(session, [_candidate(1, published=NOW)], run=run, now=NOW)
+        session.commit()
+
+    with session_factory() as session:
+        run2 = start_run(session, config_hash="h")
+        result = persist_candidates(session, [_candidate(1)], run=run2, now=NOW)
+        session.commit()
+
+    assert result.unchanged == 1
+    with session_factory() as session:
+        assert session.scalars(select(ArticleRow)).one().published_at == datetime(
+            2026, 7, 25, 12, 0
+        )
+
+
+def test_persisting_nothing_is_a_no_op(
+    session_factory: Callable[[], Session], tmp_path: Path
+) -> None:
+    config = _config(tmp_path)
+
+    with session_factory() as session:
+        run = _prepare(session, config)
+        result = persist_candidates(session, [], run=run, now=NOW)
+        session.commit()
+
+    assert result.total == 0
+    assert result.article_ids == ()

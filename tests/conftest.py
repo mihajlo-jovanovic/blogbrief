@@ -15,10 +15,17 @@ import platform
 import sqlite3
 import stat
 import sys
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
+from typing import Any
 
 import pytest
+from sqlalchemy import Engine
+from sqlalchemy.orm import Session, sessionmaker
+
+from blogbrief.config import Config
+from blogbrief.db.engine import create_application_engine
+from blogbrief.db.migrations import upgrade_to_head
 
 FIXTURES_DIR = Path(__file__).parent / "fixtures"
 BLOGWATCHER_SCHEMA_SQL = FIXTURES_DIR / "blogwatcher_schema.sql"
@@ -122,6 +129,48 @@ def fake_binary_factory(tmp_path: Path) -> Callable[[str], Path]:
         return script
 
     return factory
+
+
+def make_config(tmp_path: Path, **overrides: Any) -> Config:
+    """Build a validated `Config` pointing at scratch paths under `tmp_path`.
+
+    Used by the ingestion tests (M3 onward), which need a real `Config`
+    object but not a YAML file on disk.
+    """
+    data: dict[str, Any] = {
+        "version": 1,
+        "sources": [],
+        "paths": {
+            "blogwatcher_binary": "blogwatcher",
+            "blogwatcher_database": str(tmp_path / "blogwatcher.db"),
+            "application_database": str(tmp_path / "blogbrief.db"),
+            "reports_directory": str(tmp_path / "reports"),
+            "lock_file": str(tmp_path / "blogbrief.lock"),
+        },
+    }
+    data.update(overrides)
+    return Config.model_validate(data)
+
+
+@pytest.fixture
+def application_engine(tmp_path: Path) -> Iterator[Engine]:
+    """A migrated, empty BlogBrief application database under `tmp_path`.
+
+    Goes through Alembic rather than `Base.metadata.create_all` so the tests
+    exercise the same schema path a real run does (spec 11.1 step 6).
+    """
+    database_path = tmp_path / "blogbrief.db"
+    upgrade_to_head(database_path)
+    engine = create_application_engine(database_path)
+    try:
+        yield engine
+    finally:
+        engine.dispose()
+
+
+@pytest.fixture
+def session_factory(application_engine: Engine) -> Callable[[], Session]:
+    return sessionmaker(bind=application_engine, expire_on_commit=False)
 
 
 @pytest.fixture(autouse=True)
