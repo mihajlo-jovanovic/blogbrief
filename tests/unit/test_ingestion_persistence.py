@@ -43,12 +43,13 @@ def _candidate(
     source_id: str = "alpha",
     title: str = "A post",
     published: datetime | None = None,
+    original_url: str | None = None,
 ) -> Candidate:
     return Candidate(
         source_id=source_id,
         blogwatcher_article_id=number,
         title=title,
-        original_url=f"https://alpha.example/post-{number}?utm_source=rss",
+        original_url=original_url or f"https://alpha.example/post-{number}?utm_source=rss",
         canonical_url=f"https://alpha.example/post-{number}",
         published_at=published,
         discovered_at=NOW,
@@ -223,6 +224,78 @@ def test_descriptive_fields_are_refreshed_when_they_change(
         assert row.published_at == datetime(2026, 7, 25, 12, 0)
         assert row.updated_at == datetime(2026, 7, 26, 12, 0)
         assert row.updated_at != updated_at_before
+
+
+def test_a_refresh_never_rewrites_the_original_url(
+    session_factory: Callable[[], Session], tmp_path: Path
+) -> None:
+    """`original_url` is immutable provenance -- the URL exactly as first
+    ingested from BlogWatcher.
+
+    Candidate discovery recognizes an already-known article by its
+    canonicalized `original_url` as well as by `canonical_url`, so rotating it
+    here would throw away the key that survives a redirect-driven canonical
+    rewrite, and the article would come back as a duplicate. The other
+    descriptive fields stay refreshable.
+    """
+    config = _config(tmp_path)
+    as_ingested = "http://alpha.example/post-1?utm_source=rss"
+
+    with session_factory() as session:
+        run = _prepare(session, config)
+        persist_candidates(
+            session,
+            [_candidate(1, title="Old title", original_url=as_ingested)],
+            run=run,
+            now=NOW,
+        )
+        session.commit()
+
+    with session_factory() as session:
+        run2 = start_run(session, config_hash="h")
+        result = persist_candidates(
+            session,
+            [_candidate(1, title="Corrected title", original_url="https://alpha.example/post-1")],
+            run=run2,
+            now=NOW,
+        )
+        session.commit()
+
+    # The title change alone accounts for the update: the differing
+    # `original_url` neither contributes to it nor lands on the row.
+    assert result.updated == 1
+    assert result.inserted == 0
+    with session_factory() as session:
+        row = session.scalars(select(ArticleRow)).one()
+        assert row.original_url == as_ingested
+        assert row.title == "Corrected title"
+
+
+def test_a_differing_original_url_alone_is_not_a_change(
+    session_factory: Callable[[], Session], tmp_path: Path
+) -> None:
+    """...and it does not even mark the row as updated."""
+    config = _config(tmp_path)
+    as_ingested = "http://alpha.example/post-1?utm_source=rss"
+
+    with session_factory() as session:
+        run = _prepare(session, config)
+        persist_candidates(session, [_candidate(1, original_url=as_ingested)], run=run, now=NOW)
+        session.commit()
+
+    with session_factory() as session:
+        run2 = start_run(session, config_hash="h")
+        result = persist_candidates(
+            session,
+            [_candidate(1, original_url="https://alpha.example/post-1")],
+            run=run2,
+            now=NOW,
+        )
+        session.commit()
+
+    assert result.unchanged == 1
+    with session_factory() as session:
+        assert session.scalars(select(ArticleRow)).one().original_url == as_ingested
 
 
 def test_a_lost_publication_date_does_not_erase_a_stored_one(

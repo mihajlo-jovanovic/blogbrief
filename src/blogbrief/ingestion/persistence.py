@@ -15,6 +15,15 @@ Two judgement calls the spec leaves open, both settled here:
    publication date, BlogWatcher's row id, and the owning source) are
    refreshed, and only when they actually changed.
 
+   `original_url` is deliberately **not** among them. It is immutable
+   provenance -- the URL exactly as first ingested from BlogWatcher -- because
+   candidate discovery recognizes an already-known article by its canonicalized
+   `original_url` as well as by `canonical_url`
+   (`ingestion.discovery._load_known_canonical_urls`). Rotating it, whether
+   here or from a redirect (`content.acquisition._adopt_redirect_target`),
+   throws away the only key that still matches what BlogWatcher reports and
+   the article gets re-ingested as a duplicate.
+
 2. **`--force` does not change that.** Spec 11.4 gives `--force` exactly one
    meaning: keep articles whose canonical URL is already in BlogBrief as
    *candidates*. Reprocessing then follows from the candidate id list the
@@ -42,9 +51,9 @@ from blogbrief.logging_config import get_logger
 _logger = get_logger("ingestion.persistence")
 
 # Descriptive fields that may be refreshed on an existing row. Deliberately
-# excludes status, first_seen_run_id, discovered_at, and every content or
-# error column.
-_REFRESHABLE = ("title", "original_url", "published_at", "blogwatcher_article_id", "source_id")
+# excludes status, first_seen_run_id, discovered_at, original_url (immutable
+# provenance -- see the module docstring), and every content or error column.
+_REFRESHABLE = ("title", "published_at", "blogwatcher_article_id", "source_id")
 
 
 @dataclass(frozen=True)
@@ -89,6 +98,8 @@ def persist_candidates(
                 source_id=candidate.source_id,
                 blogwatcher_article_id=candidate.blogwatcher_article_id,
                 title=candidate.title,
+                # The only write to `original_url` anywhere: it is immutable
+                # provenance from here on (see the module docstring).
                 original_url=candidate.original_url,
                 canonical_url=candidate.canonical_url,
                 published_at=_optional_naive(candidate.published_at),
@@ -138,7 +149,6 @@ def _refresh(row: ArticleRow, candidate: Candidate) -> bool:
     """
     incoming = {
         "title": candidate.title,
-        "original_url": candidate.original_url,
         "published_at": _optional_naive(candidate.published_at),
         "blogwatcher_article_id": candidate.blogwatcher_article_id,
         "source_id": candidate.source_id,

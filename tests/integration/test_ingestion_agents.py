@@ -29,6 +29,8 @@ from sqlalchemy.orm import Session, sessionmaker
 from blogbrief import constants
 from blogbrief.blogwatcher.repository import BlogWatcherArticle, BlogWatcherRepository
 from blogbrief.config import Config
+from blogbrief.content.acquisition import _adopt_redirect_target
+from blogbrief.content.fetcher import FetchResult
 from blogbrief.db.models import Article as ArticleRow
 from blogbrief.db.repositories import upsert_sources
 from blogbrief.errors import BlogBriefError, BlogWatcherProcessError
@@ -342,8 +344,21 @@ def test_session_state_carries_only_ids_and_small_scalars(harness: Harness) -> N
 
 
 def test_a_second_run_adds_no_duplicates(harness: Harness) -> None:
-    """Spec 11.4/11.5: later runs are strictly incremental."""
+    """Spec 11.4/11.5: later runs are incremental, and bounded."""
     first_run_id = harness.start_run()
+    harness.adapter.inserts = [
+        # Discovered by the *first run's own scan* -- so discovered after that
+        # run started -- but outside the backfill window, hence rejected then.
+        # It must stay rejected on run two: the boundary is the previous run's
+        # completion, not its start, or this whole backlog comes back.
+        {
+            "id": 15,
+            "blog_id": 1,
+            "title": "Scanned but ancient",
+            "url": "https://alpha.example/scanned-ancient",
+            "published_date": _iso(NOW - timedelta(days=90)),
+        }
+    ]
     _drive(
         _ingestion_pipeline(harness),
         initial_state={state_keys.RUN_ID: first_run_id},
@@ -371,12 +386,26 @@ def test_a_second_run_adds_no_duplicates(harness: Harness) -> None:
 
     discovery = state[state_keys.DISCOVERY]
     assert discovery["first_successful_run"] is False
-    # The one article the first run stored is recognized and skipped; the
-    # three the first run rejected (ancient, undated-from-before) or that the
-    # scan just created are now candidates, because later runs ignore the
-    # backfill window entirely.
-    assert discovery["skipped"] == {"already_known": 1}
-    assert discovery["inserted"] == 3
+    # The one article the first run stored is recognized and skipped. Only the
+    # article this scan created is admitted; everything else is bounded out,
+    # which is the whole point of the two deliberate deviations from spec
+    # 11.4's unbounded later-run rule:
+    #
+    # - Alpha is established (it landed a row in run one), so its two
+    #   90-day-old posts are judged by the incremental rule: outside the
+    #   backfill window, and discovered no later than the previous run's
+    #   completion -> `not_recent`. One of them was discovered by run one's
+    #   own scan, which is the case that falsified an earlier `started_at`
+    #   boundary.
+    # - Beta admitted nothing in run one, so it still has no row at all and
+    #   counts as newly seen. Its undated post, discovered before this run's
+    #   scan, is held to the first-run rule rather than swept in.
+    assert discovery["skipped"] == {
+        "already_known": 1,
+        "not_recent": 2,
+        "unknown_date_not_discovered_this_run": 1,
+    }
+    assert discovery["inserted"] == 1
 
     with harness.session_factory() as session:
         rows = session.scalars(select(ArticleRow)).all()
@@ -384,6 +413,75 @@ def test_a_second_run_adds_no_duplicates(harness: Harness) -> None:
         assert len(canonical_urls) == len(set(canonical_urls))
         assert "https://alpha.example/brand-new" in canonical_urls
         assert canonical_urls.count("https://alpha.example/recent") == 1
+
+
+def test_a_permanent_redirect_rewrite_does_not_cause_re_ingestion(harness: Harness) -> None:
+    """Spec 10 lets M4 replace `articles.canonical_url` with a permanent
+    redirect's target. The next run must still recognize the article from the
+    URL BlogWatcher keeps reporting -- otherwise a source that redirects is
+    re-ingested in full every run.
+
+    Modeled on real data: BlogWatcher stores
+    `http://engineering.block.xyz/blog/buzz`, the fetch follows the http->https
+    permanent redirect, and BlogWatcher goes on reporting the http form
+    forever. The redirect is adopted by calling M4's own
+    `_adopt_redirect_target`, so this pins the *coupling* between the two
+    stages rather than a hand-edited row: fix 1's known-set union and spec
+    10's canonical replacement were each correct alone and jointly broken
+    while that function also moved `original_url`.
+    """
+    as_ingested = "https://alpha.example/recent"
+    redirect_target = "https://alpha.example/recent/"
+
+    first_run_id = harness.start_run()
+    _drive(
+        _ingestion_pipeline(harness),
+        initial_state={state_keys.RUN_ID: first_run_id},
+        session_id="redirect-one",
+    )
+    harness.succeed_run(first_run_id)
+
+    with harness.session_factory() as session:
+        row = session.scalars(
+            select(ArticleRow).where(ArticleRow.original_url == as_ingested)
+        ).one()
+        _adopt_redirect_target(
+            session,
+            row,
+            FetchResult(
+                requested_url=as_ingested,
+                final_url=redirect_target,
+                status_code=200,
+                content_type="text/html",
+                content=b"",
+                redirects=(as_ingested,),
+                permanently_redirected=True,
+            ),
+            allowed_schemes=harness.config.network.allowed_schemes,
+        )
+        session.commit()
+
+    with harness.session_factory() as session:
+        row = session.scalars(select(ArticleRow).where(ArticleRow.id == row.id)).one()
+        assert row.canonical_url == redirect_target
+        # The invariant the whole fix rests on.
+        assert row.original_url == as_ingested
+
+    second_run_id = harness.start_run()
+    state = _drive(
+        _ingestion_pipeline(harness),
+        initial_state={state_keys.RUN_ID: second_run_id},
+        session_id="redirect-two",
+    )
+
+    discovery = state[state_keys.DISCOVERY]
+    assert discovery["skipped"]["already_known"] == 1
+    assert discovery["inserted"] == 0
+
+    with harness.session_factory() as session:
+        canonical_urls = [row.canonical_url for row in session.scalars(select(ArticleRow)).all()]
+        assert as_ingested not in canonical_urls
+        assert canonical_urls.count(redirect_target) == 1
 
 
 def test_a_nonzero_scan_exit_fails_the_run_and_stores_stderr(harness: Harness) -> None:
@@ -472,11 +570,18 @@ def test_force_and_since_can_be_supplied_through_session_state(harness: Harness)
     assert discovery["force"] is True
     assert discovery["since"] == (NOW - timedelta(days=2)).date().isoformat()
     # `--force` re-admits the already-known recent article (no `already_known`
-    # skip at all); `--since` still excludes the 90-day-old one.
-    assert discovery["skipped"] == {"before_since": 1}
+    # skip at all) -- it is inside the backfill window, so the incremental
+    # rule keeps it. Nothing else survives, and `--force` changes none of
+    # that: it bypasses only the already-known check. The 90-day-old alpha
+    # post is reported as `not_recent` rather than `before_since` because the
+    # age rules are evaluated before `--since` narrows what is left.
+    assert discovery["skipped"] == {
+        "not_recent": 1,
+        "unknown_date_not_discovered_this_run": 1,
+    }
     assert known_ids & set(forced[state_keys.TO_CLASSIFY_IDS])
     # Re-admitting it stored nothing new: the existing row is reused.
-    assert discovery["inserted"] == 1  # only the previously-undated beta post
+    assert discovery["inserted"] == 0
 
 
 def test_discovery_alone_reads_every_article_when_no_scan_ran(harness: Harness) -> None:

@@ -89,6 +89,75 @@ def has_successful_run(session: Session, *, exclude_run_id: str | None = None) -
     return session.scalars(statement).first() is not None
 
 
+def last_successful_run_completed_at(
+    session: Session,
+    *,
+    exclude_run_id: str | None = None,
+    before: datetime | None = None,
+) -> datetime | None:
+    """`completed_at` of the most recent succeeded run, naive UTC.
+
+    The counterpart to `has_successful_run`: that answers *whether* an earlier
+    run succeeded, this answers *when it finished*. Discovery needs the
+    instant itself, because "BlogWatcher discovered this article since the
+    last successful run" is what bounds a later run's admissions
+    (`ingestion.discovery`).
+
+    **`completed_at`, not `started_at`.** The boundary has to characterize
+    "no successful run has ever seen this article", and completion is what
+    does that, given one assumption that holds by construction:
+
+    *During a run, BlogWatcher's database has exactly one writer -- that run's
+    own scan subprocess.* Spec 11.3 runs the scan to exit before spec 11.4
+    reads the database, so every article that scan discovered was visible to
+    that same run's discovery pass. Spec 11.1's exclusive process lock then
+    forbids a second concurrent run. So between a run's read and its
+    completion, nothing new can appear, and `discovered_at > completed_at`
+    exactly characterizes "never offered to a successful run".
+
+    `started_at` fails this: a run's scan necessarily starts *after* the run
+    does, so on the normal bootstrap -- a first BlogBrief run against a fresh
+    BlogWatcher database -- every article is discovered after `started_at`,
+    and the next run re-admits the entire backlog the backfill window had
+    just rejected. Measured: 182 such re-admissions with zero `not_recent`
+    skips.
+
+    The one acknowledged gap: a `blogwatcher scan` run *by hand* while a
+    BlogBrief run is in flight can land articles after that run's read but
+    before it completes, and those are then skipped. Acceptable -- spec 8
+    makes BlogBrief the owner of scanning. A manual scan *between* runs is
+    handled correctly: its articles are discovered after `completed_at` and
+    are admitted.
+
+    `exclude_run_id` leaves the current run out, exactly as
+    `has_successful_run` does; `before` additionally ignores runs that started
+    after the reference instant, so the answer is stable even if a stray
+    later-started run row exists.
+
+    Returns `None` when no such run exists -- which, for the same arguments,
+    is precisely when `has_successful_run` returns `False`.
+    """
+    statement = (
+        select(Run)
+        .where(Run.status == constants.RUN_STATUS_SUCCEEDED)
+        .order_by(Run.completed_at.desc(), Run.started_at.desc(), Run.id.desc())
+        .limit(1)
+    )
+    if exclude_run_id is not None:
+        statement = statement.where(Run.id != exclude_run_id)
+    if before is not None:
+        statement = statement.where(Run.started_at <= before)
+
+    row = session.scalars(statement).first()
+    if row is None:
+        return None
+    if row.completed_at is None:
+        # `finalize_run` always stamps it, so a succeeded run without one is a
+        # corrupt record, not a case to paper over with a permissive default.
+        raise BlogBriefError(f"succeeded run {row.id} has no completed_at timestamp")
+    return row.completed_at
+
+
 def start_run(
     session: Session,
     *,

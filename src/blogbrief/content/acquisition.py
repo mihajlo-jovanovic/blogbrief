@@ -441,6 +441,10 @@ def _match_feed(
     """Spec 11.6 steps 4-5 and spec 11.7 for one article."""
     item = _Pending(
         row=row,
+        # `original_url` is immutable provenance (see `_adopt_redirect_target`),
+        # so refetching an article that permanently redirected re-traverses the
+        # redirect -- one extra hop, and the correct trade for never losing the
+        # BlogWatcher-side key that discovery deduplicates on.
         fetch_url=row.original_url,
         source_id=row.source_id,
         feed_lookup_ok=lookup.ok if lookup else True,
@@ -640,6 +644,17 @@ def _adopt_redirect_target(
     Only for a chain that was permanent end to end (301/308), and only when no
     other row already owns the target -- `articles.canonical_url` is unique, and
     two candidates collapsing onto one destination must not abort the run.
+
+    **Only `canonical_url` moves. `original_url` is immutable provenance: the
+    URL exactly as first ingested from BlogWatcher, and nothing anywhere may
+    rewrite it.** Candidate discovery recognizes an already-ingested article by
+    `canonical_url` *or* by the canonicalized `original_url`
+    (`ingestion.discovery._load_known_canonical_urls`), and the second half of
+    that union is the only key that still matches what BlogWatcher reports
+    after this function moves the first half. Rewriting `original_url` here to
+    the redirect target destroyed it -- measured on real data:
+    `http://engineering.block.xyz/blog/buzz` was re-ingested as a duplicate on
+    the next run once both URLs had been moved to the https form.
     """
     if not result.permanently_redirected:
         return
@@ -665,7 +680,6 @@ def _adopt_redirect_target(
         redact_secrets(row.canonical_url),
         redact_secrets(canonical),
     )
-    row.original_url = result.final_url
     row.canonical_url = canonical
 
 

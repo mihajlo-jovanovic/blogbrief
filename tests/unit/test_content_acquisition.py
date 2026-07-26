@@ -388,7 +388,17 @@ def test_error_messages_are_redacted_before_storage(session_factory, config, see
 # ---------------------------------------------------------------------------
 
 
-def test_a_permanent_redirect_replaces_the_canonical_url(session_factory, config, seed) -> None:
+def test_a_permanent_redirect_replaces_the_canonical_url_only(
+    session_factory, config, seed
+) -> None:
+    """Spec 10 moves `canonical_url`; `original_url` is immutable provenance.
+
+    Candidate discovery matches an already-ingested article by its
+    canonicalized `original_url` as well as by `canonical_url`, so rewriting
+    it here would throw away the only key that still matches the URL
+    BlogWatcher keeps reporting -- and the article would be re-ingested as a
+    duplicate on the next run.
+    """
     ids = seed({"url": OTHER_URL})
     moved_to = "https://blog.example.test/moved-here"
 
@@ -403,7 +413,7 @@ def test_a_permanent_redirect_replaces_the_canonical_url(session_factory, config
 
     row = load(session_factory, ids[OTHER_URL])
     assert row.canonical_url == moved_to
-    assert row.original_url == moved_to
+    assert row.original_url == OTHER_URL
 
 
 def test_a_temporary_redirect_leaves_the_canonical_url_alone(session_factory, config, seed) -> None:

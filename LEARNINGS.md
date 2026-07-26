@@ -2,6 +2,249 @@
 
 One entry per milestone (IMPLEMENTATION_PLAN §2 "Learning capture"). Newest first.
 
+## Live smoke test against real blogs (2026-07-26, pre-M5)
+
+Pointing the M2–M4 pipeline at a real source list for the first time found six problems in an
+afternoon that 420 tests against fixtures had not. Four needed code — three deliberate,
+documented deviations from spec 11.4 plus an ordering bug — and two were configuration. They are
+all the same lesson: **the spec's rules were written for a static, well-behaved set of sources
+whose feeds only ever grow forward, and real ones are neither.**
+
+It took four live iterations to get candidate discovery right (1b, 2, 2b, 2c below), each one
+falsifying the previous fix's reasoning against real data. That sequence is kept in full rather
+than collapsed into the final rules, because the wrong turns are the instructive part — and
+because each iteration was found only by running the thing, never by a test.
+
+### 1. A permanent redirect made 105 articles look brand new (code fix)
+
+`steipete.me` 301s `/posts/foo/` → `/posts/foo`. Run N ingests the article under the canonical
+URL derived from BlogWatcher's stored URL (`/posts/foo/`); M4's fetcher follows the permanent
+redirect and, per spec 10 ("redirect targets SHOULD replace the initial canonical URL"),
+rewrites `articles.canonical_url` to `/posts/foo`. Run N+1's discovery asks "is this canonical
+URL already present in BlogBrief?" against `articles.canonical_url` alone — and BlogWatcher is
+still reporting `/posts/foo/`, which no longer matches anything. **Every article of that source
+was re-inserted.** Confirmed in the dev DB: 105 duplicate pairs, identical titles, both slash
+variants, different `first_seen_run_id`.
+
+The two spec clauses are individually reasonable and jointly broken: spec 10 moves the key that
+spec 11.4 looks up. The fix is a set union in `discovery._load_known_canonical_urls` — an
+article is "already present" if the incoming canonical URL matches a stored `canonical_url`
+**or** the canonicalized form of a stored `original_url` — the pre-redirect URL as ingested, and
+therefore the stable join key back to what BlogWatcher reports. No schema change, no data repair
+(the dev DB was wiped), `--force` unaffected. Values that fail canonicalization are skipped —
+they could never match. (The "`acquisition` never rewrites it" part of this was wishful thinking
+at the time; see 1b.)
+
+Generalizable: **when one component is allowed to rewrite an identifier, every lookup on that
+identifier needs the pre-rewrite form too.** A uniqueness constraint on the new value does not
+help; nothing ever tried to insert a colliding row.
+
+### 1b. ...which only works if `original_url` is actually immutable (code fix)
+
+The next live run still produced one duplicate:
+`http://engineering.block.xyz/blog/buzz`. Run 1 ingested it, M4's fetch followed the http→https
+permanent redirect, and `_adopt_redirect_target` executed **two** assignments —
+`row.canonical_url = canonical` *and* `row.original_url = result.final_url`. Both halves of fix
+1's union were now the https form, BlogWatcher went on reporting http forever, and the union
+matched nothing.
+
+The invariant, now stated at all three sites (`content.acquisition._adopt_redirect_target`,
+`ingestion.persistence` — its docstring, its insert, and `_REFRESHABLE`, from which
+`original_url` is removed — and `discovery._load_known_canonical_urls`):
+
+> **`articles.original_url` is immutable provenance: the URL exactly as first ingested from
+> BlogWatcher. Nothing may rewrite it, or the known-set union loses the BlogWatcher-side key.**
+
+The only remaining write is the INSERT in `persist_candidates`. Consequence, accepted: refetching
+an article that permanently redirected re-traverses the redirect, because `acquisition` fetches
+`row.original_url`. One extra hop per fetch, and the right trade.
+
+What makes this the most instructive of the six: **fix 1 and spec 10's canonical replacement were
+each individually correct and jointly wrong.** The bug was not in either piece of code but in an
+invariant neither one stated — and fix 1's own unit tests passed throughout, because they
+constructed rows with a differing `original_url` directly instead of letting M4 produce one. The
+integration test now adopts the redirect by calling `_adopt_redirect_target` itself rather than
+hand-editing the row, so it pins the *coupling* rather than the assumption; re-adding the deleted
+line fails it, and the acquisition unit test, immediately.
+
+### 2. Adding a source flooded the next run with its whole archive (code fix)
+
+Spec 11.4 scopes the `initial_backfill_days` window (and the null-date "discovered during this
+run" rule, and `unknown_date_limit_per_source`) to the **first successful run**; later runs admit
+any not-yet-known article regardless of age. That is only correct if the source list never grows.
+Adding `marc-brooker.com` after the first run made its entire full-history RSS feed "not yet
+known", and the next run ingested **162 articles reaching back to ~2008**. Today that is wasted
+fetches; from M5 on it is 162 LLM calls.
+
+Fix (`discovery._applies_backfill_window`): a **newly-seen source** — one with no row at all in
+`articles` when the pass began — is treated exactly like a first-run source and gets the same
+bounded backfill. Sources with history were left on the spec's incremental rule — which turned
+out to be the residual half of the bug, see 2b. The set is computed once per pass, so a source
+cannot stop being new halfway through its own batch, and the later-run `enabled` filter still
+applies to new sources — they are still later-run articles.
+
+Two consequences worth knowing:
+
+- A source whose articles are *all* outside the window stays "new" indefinitely, so the window
+  keeps being enforced for it. That is the desired reading of "no history".
+- `--force` does not bypass the window (it never did on a first run either); its one documented
+  meaning is re-admitting already-known articles.
+
+The three backfill skip reasons are shared with the first-run path rather than duplicated — the
+rule applied is literally the same one, and `DiscoveryOutcome.new_source_ids` already records
+which sources it was applied to (it is in the discovery log line).
+
+### 2b. ...and established sources needed a bound too (code fix)
+
+The newly-seen-source fix was re-tested against real data on fresh databases and only got
+two-thirds of the way there:
+
+| | scanned | admitted | skipped |
+|---|---|---|---|
+| Run 1 (first run) | 662 | 53 | 609 `outside_backfill_window` |
+| Run 2 | — | **160** | 52 `already_known`, 450 `outside_backfill_window` |
+
+The 450 were correct (sources that had still landed nothing stayed "new"). The 160 were the same
+flood wearing a different hat: **any source that landed even one article in run 1 became
+established**, and spec 11.4's later-run rule for an established source is unbounded — "admit any
+canonical URL not already present". So the rest of each established source's archive poured in on
+run 2 (~50 older posts from one, ~100 from another).
+
+The mistake in the first fix was reading "established" as "trustworthy". It isn't: it just means
+*something* got through once. The rule now (`discovery._incremental_reason`) admits an article
+from an established source iff
+
+- it was **published** within the backfill window, **or**
+- BlogWatcher **discovered** it at or after `R` = **`completed_at`** of the most recent succeeded
+  run (see 2c — the first attempt used `started_at` and was wrong).
+
+Neither clause works alone, which is the interesting part:
+
+- The **window alone** would silently drop real articles whenever the pipeline was down longer
+  than `initial_backfill_days`. The late scan that follows an outage finds genuinely new posts
+  that are by then "old", and `discovered_at >= R` is exactly the signal that they are new *to
+  us* rather than new *to the world*.
+- **Discovered-since-`R` alone** cannot flood — anything BlogWatcher saw before `R` was visible to
+  a run that succeeded, so it already had its chance — but it can't stand alone either, because a
+  source whose rows predate `R` for benign reasons (a re-add, a BlogWatcher re-scan) would lose
+  its recent posts.
+
+Undated articles get the `R` clause only (previously they were admitted unconditionally — the
+same hole), and the `unknown_date_limit_per_source` cap deliberately does **not** apply to
+established sources: it is a device for bounding a *first* sighting, and `R` already bounds them.
+New reason constant `not_recent`, distinct from `outside_backfill_window` because the rule is
+genuinely a different one.
+
+Generalizable: **"have we seen this before?" and "is this new?" are different questions.** Spec
+11.4 answers the second with the first, which works only until the corpus behind a source can
+grow backwards. Every incremental pipeline over a third-party index needs a *time* boundary, not
+just an identity set.
+
+### 2c. `R` is the previous run's completion, not its start (code fix)
+
+2b shipped with `R = started_at`, reasoned defensively: an article discovered while the previous
+run was mid-flight "may or may not have been in that run's snapshot", so take the earlier, safer
+boundary. The next live re-test falsified it outright — run 1 window-rejected 609 of 687, and run
+2 then admitted **182** from established sources with **zero** `not_recent` skips.
+
+The reason is embarrassingly structural: **a run's scan starts after the run starts.** So on the
+normal bootstrap — a first BlogBrief run against a fresh BlogWatcher database — *every* article
+is discovered after `started_at`, and `discovered_at >= R` re-admits on run 2 the entire backlog
+the window had just rejected. Not a wipe artifact; the standard first-two-runs path.
+
+The defensive reasoning was also just wrong, and the argument for `completed_at` is exact:
+
+1. Spec 11.3 runs the scan subprocess **to exit** before spec 11.4 reads BlogWatcher, so
+   everything that scan discovered *was* in that run's own discovery pass.
+2. That subprocess is BlogWatcher's only writer during a run, and spec 11.1's exclusive process
+   lock forbids a concurrent run.
+
+So nothing new can appear between a run's read and its completion, and `discovered_at >
+completed_at(X)` **exactly** characterizes "never offered to a successful run". Documented at the
+query site (`runs.last_successful_run_completed_at`) together with the single-writer assumption it
+depends on and the one acknowledged gap: a `blogwatcher scan` run *by hand* concurrently with a
+BlogBrief run can land articles after that run's read but before it completes, and those are
+skipped. Acceptable — spec 8 makes BlogBrief the scan owner — and a manual scan *between* runs is
+handled correctly (discovered after `completed_at` → admitted). Both sides are now unit tests.
+
+Generalizable, and the actual lesson of this whole entry: **when a boundary encodes "has anything
+already looked at this?", derive it from when the looking finished, not from when the looker
+started** — and be suspicious of a "conservative" choice that was never checked against the
+bootstrap case. Choosing the earlier timestamp *felt* safe; it disabled the check entirely.
+
+### 3. The undated cap was keeping the oldest articles (code fix)
+
+`_apply_unknown_date_limit` sorted `(discovered_at, blogwatcher_article_id)` descending — a
+composite key that looks obviously right and is exactly wrong at the tie-break. BlogWatcher v0.0.3
+stamps **one `time.Now()` per blog scan** and inserts that scan's articles in page/feed order,
+which is newest-first. So an all-undated batch arrives with a *single* shared `discovered_at`, the
+id is the only ordering left, and **the lowest id is the newest post**. Descending id therefore
+kept precisely the wrong end: verified against a real 25-article scraped index
+(anthropic.com/engineering), where a cap of 3 would have kept three 2024-era posts from the bottom
+of the page and dropped everything current.
+
+Fixed as two stable sorts (`sort(by id)` then `sort(by date, reverse=True)`) rather than a
+composite key that would have to negate one component; the same treatment is applied to the final
+candidate ordering so the two agree. This matters most for **scrape-only sources**, which never
+get a publication date at all (below) and are governed entirely by this cap.
+
+### 4. HTTP 406 from a default user agent (config only)
+
+`blog.rinesi.com` returns **406 Not Acceptable** to BlogWatcher's default UA — a WAF/CDN
+fingerprint check, not a rate limit, so retries would never have helped. Fixed with a per-source
+`user_agent` in configuration; the field already existed end to end (spec 7.2 → BlogWatcher's
+`articles.user_agent`), so no code changed. Worth remembering that a *content-negotiation* status
+code is how some CDNs say "bot".
+
+### 5. Feeds that exist but are not advertised (config only)
+
+Three sources had a working feed at a conventional path (`/feed`, `/rss.xml`, `/index.xml`) that
+autodiscovery missed because the HTML never linked it with `<link rel="alternate">`. Fixed with an
+explicit per-source `feed_url`. Also no code change — but it means "no feed found" from
+autodiscovery is a weak signal, and the config escape hatch is load-bearing rather than
+decorative.
+
+### BlogWatcher v0.0.3 scraper semantics (for future scrape-only sources)
+
+Verified against pinned commit `60a413a`'s source. `--scrape-selector` is goquery/cascadia CSS
+evaluated on the blog URL only (one request; it never follows into article pages). If the matched
+node isn't an `<a>` it takes `.Find("a").First()` (a descendant), so useful selectors are the
+anchor itself or a container wrapping it. Title = trimmed anchor text (fallback: `title` attr,
+then container text) — there is no sub-element selection, so dates/labels/deks inside the anchor
+concatenate into the title (recoverable later via a trailing-date regex if desired). Scraped
+articles **never** get a publication date (`ScrapedArticle.PublishedDate` is never assigned), so
+scrape-only sources are governed entirely by `unknown_date_limit_per_source` — which is what makes
+the tiebreak fix above matter. RSS auto-discovery runs before the scraper whenever `feed_url` is
+empty and permanently fails for feedless sites, so each scan of a scrape-only source costs two
+GETs. No User-Agent is sent unless `--user-agent` is given (`Go-http-client/1.1`). There is no
+`update` command — changing a selector means remove+add, which BlogBrief's sync already handles as
+a replacement. First working example: `anthropic-engineering` with
+`scrape_selector: 'a[href^="/engineering/"]'`, 25 articles, rescan-stable.
+
+### Testing note
+
+The code fixes are covered in `tests/unit/test_ingestion_discovery.py` (15 new cases, including
+the exact redirect shape and the exact scrape-batch shape from real data),
+`tests/unit/test_ingestion_persistence.py` (2, for the provenance invariant) and one end-to-end
+case in `tests/integration/test_ingestion_agents.py`. Six existing tests changed, every one of
+them asserting behavior these fixes deliberately replace — including
+`test_a_permanent_redirect_replaces_the_canonical_url`, which asserted the very rewrite that
+caused 1b and is now named `..._only`. The unit harness now pins
+the previous run's `started_at` **and** `completed_at` explicitly rather than letting the wall
+clock supply them: after 2b/2c every later-run decision is measured against `completed_at`, a
+boundary in the real present made every fixture dated in the test's past meaningless, and the
+five-minute gap between the two is what makes "discovered while the previous run was in flight"
+expressible at all. The second-run integration test now seeds an article discovered by the *first
+run's own scan*, which is precisely the shape that falsified 2b.
+
+Suite 420 → 438, still passing with `socket.getaddrinfo` / `create_connection` /
+`socket.socket.connect` monkeypatched to raise. Worth stating plainly: **420 fixture-based tests
+did not catch any of these**, and each round of fixture-based tests written for a fix failed to
+catch the next one — they encoded the same assumptions as the code they were written beside (2b's
+tests assumed 2c's boundary; fix 1's tests hand-built the very row shape 1b showed M4 would never
+produce). Every one of these needed real feed data, a real two-run sequence, or a close reading of
+the upstream binary's source. Fixtures encode what you already believe.
+
 ## M4 — Content pipeline (2026-07-26, COMPLETE)
 
 Built the content-acquisition layer (`src/blogbrief/content/`: `urlguard`, `fetcher`, `feeds`,
