@@ -1,0 +1,92 @@
+# Example BlogBrief configuration (spec section 7.2).
+#
+# Copy this file to `config/sources.yaml` (the default path; see spec 7.1 and
+# `blogbrief.constants.DEFAULT_CONFIG_PATH`) and adjust sources/interests to
+# taste. `config/sources.yaml` itself is not committed -- it is a personal,
+# curated source list.
+#
+# The `${VAR}` placeholders below are resolved from the environment at load
+# time (spec 7.2). They are intentionally left unresolved in this example:
+# `blogbrief validate` does not require them (they're only needed once
+# `blogbrief run` makes a live provider call), and printing them as
+# placeholders keeps this file provider-agnostic.
+
+version: 1
+
+sources:
+  - id: harper
+    name: Harper Reed
+    url: https://harper.blog/
+
+  - id: anthropic-engineering
+    name: Anthropic Engineering
+    url: https://www.anthropic.com/engineering
+
+  - id: terrible-software
+    name: Terrible Software
+    url: https://terriblesoftware.org/
+
+  - id: mat-duggan
+    name: Mat Duggan
+    url: https://matduggan.com/author/mathew/
+
+  - id: engineering-blogs
+    name: Engineering Blogs
+    url: https://engineeringblogs.xyz/
+    enabled: false
+
+interests:
+  - AI agents
+  - coding agents
+  - LLM infrastructure and evaluation
+  - cybersecurity
+  - software architecture
+  - platform engineering
+  - engineering leadership
+  - programming languages
+  - general technology commentary
+
+editorial:
+  technical_weight: 0.70
+  commentary_weight: 0.30
+  minimum_relevance: 0.55
+  minimum_final_score: 0.58
+  fetch_full_text_threshold: 0.40
+  report_word_budget: 900
+  maximum_articles: 10
+  maximum_articles_per_topic: 4
+  minimum_distinct_sources: 2
+
+processing:
+  initial_backfill_days: 7
+  unknown_date_limit_per_source: 3
+  fetch_concurrency: 6
+  summarization_concurrency: 3
+  blogwatcher_workers: 8
+  request_timeout_seconds: 30
+  maximum_response_bytes: 5000000
+  retry_count: 2
+  retry_backoff_seconds: 2
+
+llm:
+  provider: openai
+  classification_model: ${BLOGBRIEF_CLASSIFICATION_MODEL}
+  summarization_model: ${BLOGBRIEF_SUMMARIZATION_MODEL}
+  synthesis_model: ${BLOGBRIEF_SYNTHESIS_MODEL}
+  temperature: 0
+  classification_batch_size: 10
+  maximum_article_characters: 50000
+
+paths:
+  blogwatcher_binary: blogwatcher
+  blogwatcher_database: ./data/blogwatcher.db
+  application_database: ./data/blogbrief.db
+  reports_directory: ./reports
+  lock_file: ./data/blogbrief.lock
+
+network:
+  user_agent: BlogBrief/0.1
+  allow_private_networks: false
+  allowed_schemes:
+    - https
+    - http

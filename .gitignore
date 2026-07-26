@@ -1,0 +1,33 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+
+# Secrets (spec section 17)
+.env
+*.env
+
+# Personal curated source list; config/sources.yaml.example is the committed template
+config/sources.yaml
+
+# Runtime artifacts
+data/*.db
+data/*.db-*
+data/*.lock
+reports/*.md
+
+# Pinned BlogWatcher binaries (large, platform-specific; reproducible via
+# deployment/build_blogwatcher.sh). Also covers the copy deploy.py stages
+# into deployment/m0_spike/spike_agent/bin/ before bundling.
+deployment/bin/*
+!deployment/bin/.gitkeep
+deployment/m0_spike/spike_agent/bin/
+
+# Claude Code personal settings (machine-specific paths)
+.claude/settings.local.json
