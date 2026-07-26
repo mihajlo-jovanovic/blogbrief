@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Chunking is the whole game &mdash; Example Engineering</title>
+</head>
+<body>
+  <header class="site-header">
+    <nav><ul>
+      <li><a href="/">Home</a></li><li><a href="/archive">Archive</a></li>
+      <li><a href="/about">About</a></li><li><a href="/feed.xml">RSS</a></li>
+    </ul></nav>
+  </header>
+  <div id="cookie-consent"><p>We use cookies. Accept all?</p></div>
+  <main>
+  <article>
+    <h1>Chunking is the whole game</h1>
+    <p class="byline">Posted 21 July 2026</p>
+    <p>Retrieval-augmented generation shifts the hard part of an assistant from the model to the index. Most teams discover this the first time a user asks a question whose answer lives in three different documents that were chunked independently.</p>
+    <p>The naive pipeline splits every document on a fixed token boundary, embeds each chunk, and hopes cosine similarity does the rest. It works well enough on a demo corpus and falls apart the moment the corpus contains tables, changelogs, or anything with a heading hierarchy that matters.</p>
+    <p>A better default is to chunk on structural boundaries and carry the heading path into the chunk text. The retrieval step then has something to match against beyond the raw prose, and the generation step gets a citation it can render without guessing.</p>
+    <p>Evaluation is where most of these projects stall. Teams instrument end-to-end answer quality, see it move, and cannot tell whether retrieval or generation was responsible. Splitting the metric in two is boring and unglamorous and pays for itself within a week.</p>
+    <p>For retrieval, measure recall at k against a small hand-labelled set of question-to-passage pairs. Fifty pairs is enough to catch a regression. For generation, hold retrieval fixed and score faithfulness against the retrieved passages only.</p>
+    <p>The last piece is cost. Every additional retrieved passage is tokens on every request, and the marginal passage almost never changes the answer. Sweeping k from ten down to four is usually free accuracy-wise and cuts the bill by more than half.</p>
+    <p>None of this is novel. It is, however, the set of decisions that separates a retrieval system that survives contact with real users from one that demos beautifully and is quietly switched off six weeks later.</p>
+    <h2>What to measure</h2>
+    <p>Instrument retrieval and generation separately, or you will spend a quarter arguing about
+    which half regressed. The instrumentation is a day of work and it settles the argument
+    permanently.</p>
+    <pre><code>recall_at_k(questions, k=4)</code></pre>
+  </article>
+  </main>
+  <section class="comments">
+    <h3>Comments</h3>
+    <p>Great post! Have you tried a graph index instead?</p>
+  </section>
+  <footer><p>&copy; 2026 Example Engineering. All rights reserved.</p></footer>
+</body>
+</html>

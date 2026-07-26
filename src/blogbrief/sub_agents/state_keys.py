@@ -19,10 +19,17 @@ CANDIDATE_IDS = "candidate_ids"
 # consumes in M5.
 TO_CLASSIFY_IDS = "to_classify_ids"
 
+# Written by `FetchExtractAgent`: BlogBrief `articles.id` values that reached
+# `fetched` this run (spec 11.9-11.10) and therefore have a body in SQLite for
+# the summarization stage (M5) to read. IDs only -- the bodies never enter
+# session state (plan §3 rule 3).
+FETCHED_IDS = "fetched_ids"
+
 # Flat summaries for observability (plan §5) and for LLM stages that render
 # state placeholders into instructions.
 SCAN = "scan"
 DISCOVERY = "discovery"
+FETCH = "fetch"
 
 # ISO-8601 timestamp of when this run's BlogWatcher scan began. Spec 11.4
 # needs it to decide which undated articles were "discovered during the

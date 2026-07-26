@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Partial Feed</title>
+  <entry>
+    <title>Teaser entry</title>
+    <link rel="alternate" href="https://other.example.test/teaser"/>
+    <summary type="html">&lt;p&gt;A short teaser and nothing more. Continue reading&lt;/p&gt;</summary>
+  </entry>
+</feed>

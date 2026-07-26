@@ -125,6 +125,123 @@ class MigrationError(DatabaseError):
     error_code = "MIGRATION_FAILED"
 
 
+# ---------------------------------------------------------------------------
+# Content acquisition (spec 11.6-11.10). Every error below is an *item-level*
+# failure (spec 15.2): it fails one article, never the run. They therefore all
+# carry the generic exit code -- if one ever does reach the CLI it is because
+# the caller chose to escalate it, not because a fetch went wrong.
+#
+# `retryable` encodes spec 15.3's list directly, so the fetch retry loop, the
+# stored `articles.last_error_code`, and spec 15.4's resumption rule all read
+# the same fact from one place.
+# ---------------------------------------------------------------------------
+
+
+class ContentError(BlogBriefError):
+    """Base class for feed/fetch/extraction failures (spec 15.2)."""
+
+    error_code = "CONTENT_ERROR"
+    retryable: bool = False
+
+
+class UrlRejectedError(ContentError):
+    """The URL failed validation before any connection was attempted."""
+
+    error_code = constants.ERROR_FETCH_URL_REJECTED
+
+
+class PrivateNetworkRejectedError(ContentError):
+    """The URL resolves to a loopback, link-local, or private address."""
+
+    error_code = constants.ERROR_FETCH_PRIVATE_NETWORK
+
+
+class DnsResolutionError(ContentError):
+    """The hostname could not be resolved, so it could not be validated."""
+
+    error_code = constants.ERROR_FETCH_DNS_FAILED
+
+
+class FetchTimeoutError(ContentError):
+    """The request exceeded `processing.request_timeout_seconds`."""
+
+    error_code = constants.ERROR_FETCH_TIMEOUT
+    retryable = True
+
+
+class FetchConnectionError(ContentError):
+    """A transport-level failure: reset connection, protocol error, DNS-free
+    connect failure."""
+
+    error_code = constants.ERROR_FETCH_CONNECTION_FAILED
+    retryable = True
+
+
+class HttpStatusError(ContentError):
+    """A non-success HTTP status.
+
+    Which subclass you get is decided by `for_status`, so retryability is
+    derived from spec 15.3's list rather than re-judged at each call site.
+    """
+
+    error_code = constants.ERROR_FETCH_HTTP_STATUS
+
+    def __init__(self, message: str, *, status_code: int, error_code: str | None = None) -> None:
+        super().__init__(message, error_code=error_code)
+        self.status_code = status_code
+
+    @staticmethod
+    def for_status(status_code: int, url: str) -> HttpStatusError:
+        if status_code in constants.RETRYABLE_HTTP_STATUSES:
+            return TransientHttpStatusError(
+                f"{url} returned HTTP {status_code}", status_code=status_code
+            )
+        return HttpStatusError(f"{url} returned HTTP {status_code}", status_code=status_code)
+
+
+class TransientHttpStatusError(HttpStatusError):
+    """HTTP 429 or 500/502/503/504 -- spec 15.3's retryable statuses."""
+
+    error_code = constants.ERROR_FETCH_HTTP_TRANSIENT
+    retryable = True
+
+
+class TooManyRedirectsError(ContentError):
+    """The redirect chain exceeded `constants.MAX_REDIRECTS`."""
+
+    error_code = constants.ERROR_FETCH_TOO_MANY_REDIRECTS
+
+
+class ResponseTooLargeError(ContentError):
+    """The response exceeded `processing.maximum_response_bytes`."""
+
+    error_code = constants.ERROR_FETCH_RESPONSE_TOO_LARGE
+
+
+class UnsupportedContentTypeError(ContentError):
+    """The response media type is not one the extractor handles (spec 11.9)."""
+
+    error_code = constants.ERROR_FETCH_UNSUPPORTED_CONTENT_TYPE
+
+
+class FeedParseError(ContentError):
+    """A fetched feed could not be parsed into entries (spec 11.6)."""
+
+    error_code = constants.ERROR_FEED_PARSE_FAILED
+
+
+class ExtractionFailedError(ContentError):
+    """Neither Trafilatura nor the fallback produced any content (spec 11.10)."""
+
+    error_code = constants.ERROR_CONTENT_EXTRACTION_FAILED
+
+
+class ExtractionEmptyError(ContentError):
+    """Extraction produced fewer than 100 meaningful words (spec 11.10)."""
+
+    error_code = constants.ERROR_CONTENT_EXTRACTION_EMPTY
+
+
 class ProviderError(BlogBriefError):
     """LLM provider configuration/authentication failure (exit code 6)."""
 

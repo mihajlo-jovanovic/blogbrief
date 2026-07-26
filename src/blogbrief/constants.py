@@ -90,6 +90,89 @@ TRACKING_QUERY_PARAMETERS: frozenset[str] = frozenset(
     }
 )
 
+# ---------------------------------------------------------------------------
+# Content pipeline (spec 11.6-11.10, 11.9's fetch rules, 15.2-15.4)
+# ---------------------------------------------------------------------------
+
+# Spec 11.7's feed-content completeness threshold. A constant for now, which
+# spec 11.7 explicitly permits ("Configuration SHOULD permit the minimum word
+# threshold to be changed later, but it may be a constant in the first
+# implementation"); `content.completeness.CompletenessPolicy` is the seam a
+# future config field would feed.
+MINIMUM_FEED_CONTENT_WORDS = 250
+
+# Spec 11.10: "If extraction yields fewer than 100 meaningful words, mark the
+# item `failed` with `CONTENT_EXTRACTION_EMPTY`".
+MINIMUM_EXTRACTED_WORDS = 100
+
+# Spec 11.9 requires "limited redirects" but spec 7.2 has no field for the
+# limit. Five hops covers http->https, apex->www, and a slug rename with room
+# to spare; anything longer is a loop or a tracker chain.
+MAX_REDIRECTS = 5
+
+# Total `articles.fetch_attempts` an article may accumulate across runs before
+# it stops being resumable. Spec 15.4 says retryable `failed` articles "MAY
+# resume" without bounding how often; without a ceiling a permanently broken
+# URL would be re-fetched on every daily run forever.
+MAX_FETCH_ATTEMPTS = 5
+
+# Response media types the extractor understands (spec 11.9: reject "clearly
+# non-HTML content unless a future extractor supports it").
+HTML_CONTENT_TYPES: frozenset[str] = frozenset(
+    {
+        "text/html",
+        "application/xhtml+xml",
+    }
+)
+
+# Media types a syndication feed may legitimately be served as. Deliberately
+# wide: misconfigured blogs serve Atom as text/plain or text/html surprisingly
+# often, and feedparser sniffs the payload itself.
+FEED_CONTENT_TYPES: frozenset[str] = frozenset(
+    {
+        "application/atom+xml",
+        "application/rss+xml",
+        "application/xml",
+        "application/rdf+xml",
+        "application/json",
+        "application/feed+json",
+        "text/xml",
+        "text/html",
+        "text/plain",
+    }
+)
+
+# HTTP statuses spec 15.3 names as retryable.
+RETRYABLE_HTTP_STATUSES: frozenset[int] = frozenset({429, 500, 502, 503, 504})
+
+# Item-level error codes stored in `articles.last_error_code` (spec 9.2, 15.2).
+ERROR_FETCH_URL_REJECTED = "FETCH_URL_REJECTED"
+ERROR_FETCH_PRIVATE_NETWORK = "FETCH_PRIVATE_NETWORK_REJECTED"
+ERROR_FETCH_DNS_FAILED = "FETCH_DNS_FAILED"
+ERROR_FETCH_TIMEOUT = "FETCH_TIMEOUT"
+ERROR_FETCH_CONNECTION_FAILED = "FETCH_CONNECTION_FAILED"
+ERROR_FETCH_HTTP_STATUS = "FETCH_HTTP_STATUS"
+ERROR_FETCH_HTTP_TRANSIENT = "FETCH_HTTP_TRANSIENT"
+ERROR_FETCH_TOO_MANY_REDIRECTS = "FETCH_TOO_MANY_REDIRECTS"
+ERROR_FETCH_RESPONSE_TOO_LARGE = "FETCH_RESPONSE_TOO_LARGE"
+ERROR_FETCH_UNSUPPORTED_CONTENT_TYPE = "FETCH_UNSUPPORTED_CONTENT_TYPE"
+ERROR_FEED_PARSE_FAILED = "FEED_PARSE_FAILED"
+ERROR_CONTENT_EXTRACTION_FAILED = "CONTENT_EXTRACTION_FAILED"
+ERROR_CONTENT_EXTRACTION_EMPTY = "CONTENT_EXTRACTION_EMPTY"
+
+# Spec 15.4: only a `failed` article whose stored error code is in this set may
+# resume on a later run. Derived from spec 15.3's retryable list -- connection
+# reset, timeout, HTTP 429, HTTP 500/502/503/504 -- and nothing else. In
+# particular a DNS failure is *not* here: spec 15.3 does not list it, and a
+# hostname that no longer resolves is usually a dead blog rather than a blip.
+RETRYABLE_ERROR_CODES: frozenset[str] = frozenset(
+    {
+        ERROR_FETCH_TIMEOUT,
+        ERROR_FETCH_CONNECTION_FAILED,
+        ERROR_FETCH_HTTP_TRANSIENT,
+    }
+)
+
 # BlogWatcher integration (spec section 8)
 BLOGWATCHER_DB_ENV_VAR = "BLOGWATCHER_DB"
 
