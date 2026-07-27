@@ -278,8 +278,10 @@ deploy/streaming gotchas). Still open:
 
 - Actual Agent Engine request-timeout behavior for a **multi-minute** run (M0 only proved a ~6s
   invocation streams cleanly) — test with a deliberate long-running stage in M3+.
-- Gemini 3.x access for this project (404 in all endpoints as of 2026-07-25; running
-  `gemini-2.5-pro` until the frontier tier unlocks — check Model Garden periodically).
+- Gemini 3.x access for this project (404 in all endpoints as of 2026-07-25; re-checked
+  2026-07-27 via `countTokens` probes — five 3.x ID spellings, `us-central1` + `global`, all 404,
+  no 403s so not an allowlist gate; running `gemini-2.5-pro` until the frontier tier unlocks —
+  check Model Garden periodically).
 - Cloud Scheduler daily trigger (M7) and Agent Engine idle-cost verification in Billing after
   the first scheduled week.
 - Sweep spike engines + staging bucket after M0 teardown.

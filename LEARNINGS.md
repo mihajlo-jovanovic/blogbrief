@@ -179,8 +179,31 @@ DEBUG only. `llm_calls` has no column that could hold a prompt, and there is a t
   if it shows up in `llm_calls`.
 - **No real-Gemini call has been made yet.** `deployment/verify_llm_stages.py` exercises all three
   stages against a live model against a scratch database; it is written but unrun (three calls,
-  about a cent). The still-open multi-minute Agent Engine invocation test (plan §8) is also
-  untouched — M5's stages complete in milliseconds against `FakeLlm`.
+  about a cent). ~~Still unrun~~ — run 2026-07-27, see below. The still-open multi-minute Agent
+  Engine invocation test (plan §8) remains untouched — M5's stages complete in milliseconds against
+  `FakeLlm`.
+
+### Real-Gemini verification (2026-07-27, PASS)
+
+`deployment/verify_llm_stages.py --verbose` against `gemini-2.5-pro` on Vertex (ADC, local run):
+all three stages produced schema-valid structured output on the first attempt — including the
+nested `DailyBrief` — with id validation clean (`unknown_ids=() duplicate_ids=() missing_ids=()`),
+no retries, and sensible `final_score` values (0.9475 / 0.8875) computed from the returned
+dimensions. Fencing held: no Markdown in the plain-text fields, no instruction-following from the
+fenced blocks, and the DEBUG payload-head log line exposed only the editorial preamble (spec 16.3).
+
+- **The summarizer is body-driven, not title-driven.** The script deliberately gives the second
+  article a mismatched title over the same body; the model summarized the body and ignored the
+  title. Correct behaviour — but downstream, synthesis then narrated the duplicate pair as "two
+  teams share their experiences", inventing a second team. Real deduplicated inputs shouldn't
+  produce this shape; remember it when writing M6's golden synthesis cases.
+- **Latency is the operative number: 16–22s per `gemini-2.5-pro` call.** Classification took 21.6s
+  for a single 2-article batch — a 250-candidate burst is 25 sequential batches, ~9 minutes on
+  classification alone. Summarization concurrency works as built (two calls overlapped, both ~18s).
+  Two consequences: (a) classify should run on `gemini-2.5-flash` (config already supports
+  per-stage models) with pro kept for summarize/synthesize; (b) a realistic full run is now
+  clearly multi-minute, so plan §8's Agent Engine invocation-timeout test at M7 is a real
+  question, not a formality — the `PullState`/`PushState` resumability seam is the fallback.
 
 ## Live smoke test against real blogs (2026-07-26, pre-M5)
 
