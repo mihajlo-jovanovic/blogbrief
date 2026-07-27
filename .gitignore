@@ -31,3 +31,6 @@ deployment/m0_spike/spike_agent/bin/
 
 # Claude Code personal settings (machine-specific paths)
 .claude/settings.local.json
+
+# Local DB/report backups
+data/backup*/
