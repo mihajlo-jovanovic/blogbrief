@@ -516,6 +516,38 @@ def test_the_post_classification_state_set_is_a_constructor_argument(
     assert harness.recorder.requested == []
 
 
+def test_the_post_classification_input_key_is_a_constructor_argument(
+    harness: Harness,
+) -> None:
+    """The other half of the M5 seam: with the classify stage in place this
+    stage reads `to_fetch_ids` -- the articles spec 11.8's fetch rule admitted
+    -- rather than M3's `to_classify_ids`."""
+    run_id = harness.start_run()
+    ids = harness.add_articles(
+        run_id,
+        {"url": FULL_URL, "status": constants.ARTICLE_STATE_PREFILTERED},
+        {"url": TEASER_URL, "status": constants.ARTICLE_STATE_IRRELEVANT},
+    )
+
+    state = drive(
+        harness.agent(
+            eligible_states=CLASSIFIED_ELIGIBLE_STATES,
+            input_key=state_keys.TO_FETCH_IDS,
+        ),
+        initial_state={
+            state_keys.RUN_ID: run_id,
+            # M3's key is present and would have offered both articles; the
+            # classify stage's key is the one that is read.
+            state_keys.TO_CLASSIFY_IDS: list(ids.values()),
+            state_keys.TO_FETCH_IDS: [ids[FULL_URL]],
+        },
+        session_id="classified-input-key",
+    )
+
+    assert state[state_keys.FETCHED_IDS] == [ids[FULL_URL]]
+    assert harness.row(ids[TEASER_URL]).status == constants.ARTICLE_STATE_IRRELEVANT
+
+
 # ---------------------------------------------------------------------------
 # Wiring
 # ---------------------------------------------------------------------------

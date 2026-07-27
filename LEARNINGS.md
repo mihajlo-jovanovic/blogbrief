@@ -2,6 +2,186 @@
 
 One entry per milestone (IMPLEMENTATION_PLAN §2 "Learning capture"). Newest first.
 
+## M5 — ADK LLM stages (2026-07-26, COMPLETE)
+
+Built the three LLM stages (spec 11.8 classification, 11.11 full-content score + summary, 11.14
+daily synthesis), the wire schemas, the versioned prompts, the `llm_calls` telemetry, and `FakeLlm`.
+Suite went 438 → 634 tests, all offline: re-ran the whole thing with `socket.getaddrinfo`,
+`socket.create_connection`, and `socket.socket.connect` monkeypatched to raise — **634/634 still
+pass**, so nothing in the repo makes a model call.
+
+Layered like M3 and M4: one model seam (`llm/client.py`), three database-aware orchestrators
+(`llm/classification.py`, `llm/summarization.py`, `llm/synthesis.py`), thin stage agents over them.
+No new dependencies — `google-adk` and `pydantic` were already there, and the LLM error categories
+(spec 13.3) had been modelled in `errors.py` since M1.
+
+### ADK 2.5.0: five things checked against the installed source, not assumed
+
+1. **Model substitution is by *instance*, not by registry or monkeypatch.** `LlmAgent.model` is
+   `Union[str, BaseLlm]` (`agents/llm_agent.py:238`) and `canonical_model` returns an
+   already-constructed `BaseLlm` unchanged (line 609) instead of consulting `LLMRegistry`. So
+   `FakeLlm(BaseLlm)` passed as `model=` is the entire test-double mechanism: no HTTP interception,
+   no env vars, no patching. `FakeLlm.supported_models()` returns `[]` so it can never be resolved
+   *from* a model string — the fake cannot leak into a real run, and a real model string can't
+   accidentally get a fake.
+
+2. **An `InstructionProvider` callable sets `bypass_state_injection=True`.**
+   `canonical_instruction` returns `(text, bypass)` and the flag is `True` for any non-`str`
+   instruction (`agents/llm_agent.py:696`), which makes `instructions.py` skip
+   `inject_session_state`. **This is a security property, not a convenience.** A plain-string
+   instruction gets `{placeholder}` expansion applied to it — so a template string carrying article
+   text would have any `{...}` a blog post happened to contain expanded (or blow up) as a state
+   key. The synthesis stage therefore uses a provider callable, and the two driven stages build
+   their requests by hand and never go through instruction templating at all. M0's note that
+   "no `InstructionProvider` callable is needed for `{state_key}` substitution" is true and
+   exactly backwards from what this milestone needs.
+
+3. **`static_instruction` + `instruction` together give you a system/user split for free.** When
+   both are set, `_build_instructions` appends the static half to `system_instruction` and the
+   dynamic half as a **user `Content`** (`flows/llm_flows/instructions.py`). That is precisely the
+   shape spec 17 wants — BlogBrief's rules in the instruction channel, untrusted article text in a
+   data turn — and it means the `LlmAgent` stage and the hand-built `StructuredLlmClient` requests
+   are the same shape. Confirmed on a live request: system was
+   `'SYSTEM PART\n\nYou are an agent. Your internal name is "synth".'`, contents were
+   `[user: 'DYNAMIC PART']`.
+
+4. **`include_contents='none'` does *not* mean "no prior transcript".** Plan §3 rule 4 says it is
+   set "so earlier stages' transcripts don't leak into later prompts". Measured, it does less:
+   `_get_current_turn_contents` anchors the "current turn" on the latest user event **or another
+   agent's reply**, so the immediately preceding sibling agent's event arrives as a second user turn
+   reading `"For context:" / "[chatty] said: SECRET-PRIOR-STAGE-TEXT"`. (Curiously the *user's* own
+   trigger message was dropped, because the sibling's event is the later anchor.) This is harmless
+   in BlogBrief only because every stage's event text is a count summary — and
+   `test_include_contents_none_still_admits_the_previous_stages_event_text` now fails if a stage
+   ever puts a title, URL, or body in its event text. **Generalizable: `include_contents='none'`
+   isolates *turns*, not *siblings*.**
+
+5. **`output_key` receives a `dict`, not the Pydantic object.** `LlmAgent._save_output_to_state`
+   runs `validate_schema(...)`, which is `schema.model_validate_json(text).model_dump(exclude_none=True)`
+   (`utils/_schema_utils.py:122`). So `state["brief"]` is JSON-safe by construction — good for the
+   deployed session store — but M6's renderer must `DailyBrief.model_validate(state["brief"])`
+   rather than expect a model. Also: `after_model_callback` fires **before** `output_key` is
+   written, which is what makes it the right place to enforce spec 11.14's rejection — an invalid
+   brief never reaches session state.
+
+Bonus: `after_model_callback` is the **only** hook that sees `usage_metadata`, so it is where the
+synthesis stage's `llm_calls` row is written (`before_model_callback` starts the stopwatch, keyed by
+`invocation_id` so overlapping invocations can't cross telemetry).
+
+### The classify stage is a `BaseAgent` driver, not the plan's bare `LlmAgent`
+
+Plan §3 sketches `classify_agent = LlmAgent(output_schema=ClassificationBatch, output_key="scores")`
+"batched ≤ `classification_batch_size`". Those two requirements are in tension: a `SequentialAgent`
+runs each sub-agent exactly once, so a bare `LlmAgent` gets exactly **one** model call, and spec
+18's 250-candidate burst at a batch size of 10 needs 25. Plan §3 rule 1 already resolved the
+identical problem for summarization, so classification follows it.
+
+**The alternative was tried and rejected.** Keep the `LlmAgent`, run it once per batch from a
+driver, and pass each batch through session state (`state["classify_batch_ids"]`) so the agent's
+`InstructionProvider` reads that batch out of SQLite. It *works* — but only because the `Runner`
+happens to apply an event's `state_delta` before pulling the next event out of the driver's async
+generator. Making 25 model calls depend on the framework's event-loop ordering is a bad trade for a
+stage whose observable behaviour is identical either way. The plan's *intent* is fully preserved:
+Pydantic `output_schema` via ADK's own `LlmRequest.set_output_schema`, prompts versioned, IDs in
+state, and a driven request that carries **no prior contents at all** — strictly stronger than
+`include_contents='none'` (see finding 4).
+
+Synthesis stayed a real `LlmAgent`, because spec 13.5 makes it one call per report, which is exactly
+what a `SequentialAgent` sub-agent is. So the milestone still exercises `output_schema`,
+`output_key`, `include_contents`, `static_instruction`, `InstructionProvider`, and both model
+callbacks for real.
+
+### Judgement calls the spec/plan leave open
+
+1. **`ScoredArticleSummary` is the per-article `output_schema`, not `ArticleSummary`.** Spec 11.11
+   requires the full-content pass to return "a validated score **and** summary", and spec 13.1's
+   provider interface names the pair `ScoredArticleSummary`. One call returning both also sends the
+   body once instead of twice, which matters at 50k characters per article.
+2. **`scoring/formula.py` (spec 11.12) landed in M5, ahead of its M6 milestone.**
+   `article_scores.final_score` is `NOT NULL`, so a score row cannot be written without it. The
+   options were a placeholder `0.0` (dishonest data in a table M6 then ranks on) or the six-line
+   formula now. `scoring/selector.py` (spec 11.13) is still M6's.
+3. **Dimensions are clamped, not rejected.** `schemas.UnitInterval` is
+   `Annotated[float, BeforeValidator(clamp)]`. Spec 11.12 mandates clamping; failing a whole batch
+   of ten because one number came back `1.05` would be strictly worse. Non-numeric values still
+   raise, so genuinely broken output is not swallowed. Clamping is applied twice on purpose — at the
+   wire boundary and again in `ScoreDimensions.__post_init__` — so the formula is safe for a caller
+   replaying dimension values straight out of the database.
+4. **`llm.provider` became a label, not a dispatch key.** `constants.SUPPORTED_LLM_PROVIDERS` gained
+   `google` (plan §2's provider decision supersedes spec 2.2's OpenAI-only); `openai` stays valid,
+   since retiring it would invalidate every existing `sources.yaml` and `LiteLlm` still reaches it.
+   Which implementation runs is decided entirely by the model *string* through `LLMRegistry`. The
+   field's only job is `article_scores.provider` / `article_summaries.provider` /
+   `llm_calls.provider` (spec 9.2).
+5. **The model's echoed `article_id` is overwritten with ours.** Spec 13.5 makes identity the
+   application's business. Trusting the echo would write a summary onto another article's row — or,
+   given the foreign key, abort the run. A classification score for an ID we never sent is dropped
+   with a warning; an article the model silently omitted stays `discovered` so the next run retries
+   it rather than losing it.
+6. **Escalation policy differs per stage, deliberately.** Classification escalates when *every*
+   batch failed (the LLM analogue of spec 11.6's last clause) — no classification means nothing to
+   fetch. Summarization does **not** escalate by default: spec 11.16 makes "no articles qualified" a
+   *successful* run that still produces a report, and a day on which every summary was refused is
+   indistinguishable from that downstream. Both are constructor flags, following M4's precedent.
+7. **Retries cover only spec 13.3's transient categories.** `LLM_RATE_LIMITED`, `LLM_TIMEOUT`,
+   `LLM_TRANSIENT_PROVIDER_ERROR`. `LLM_INVALID_STRUCTURED_OUTPUT` is deliberately absent — spec
+   13.2 says "do not retry invalid content indefinitely", and a schema the model cannot satisfy will
+   not start satisfying it on attempt three. Nor is `LLM_AUTHENTICATION_FAILED`.
+8. **Spec 11.8's "complete feed content skips classification" is a near-dead path** in the plan's
+   ordering. Plan §3 runs discovery → classify → fetch, but spec 11.6's feed lookup (which is what
+   sets `feed_content_complete`) lives *inside* `FetchExtractAgent`, after classification. So on a
+   first pass the column is always NULL. Implemented and tested anyway, because it becomes live on
+   a re-run of an article whose feed content an earlier run already stored.
+9. **A `fetched` article with no stored body is marked `failed`, not sent.** Sending an empty
+   prompt to a model would burn a call and produce a hallucinated summary; the row is a bug
+   upstream and says so (`CONTENT_EXTRACTION_EMPTY`).
+10. **`FakeLlm` lives in `src/blogbrief/llm/fake.py`, not `tests/`.** Plan §6's layout sketch puts
+    it under `tests/`, but plan §7's first vertical slice wants the pipeline "run **locally via
+    `cli.py`**" with `FakeLlm` and no provider account, and M6's two smoke runs want the same. A
+    double only `tests/` can import cannot serve that. Its default responder is deterministic
+    across processes (SHA-256 of the article ID, never `hash()`, never a clock), which is what will
+    make M6's golden report reproduce.
+11. **Prompt payloads are fenced with a scrubbed sentinel.** Untrusted text goes inside
+    `<<<BLOGBRIEF <LABEL> >>> ... <<<BLOGBRIEF END <LABEL> >>>`, and any fence-shaped string inside
+    the untrusted text is replaced with `[removed]` first — so a hostile page cannot close its own
+    fence and continue as if it were BlogBrief speaking. Tested with a real injection payload.
+
+### Redaction (spec 16.3) needed one non-obvious fix
+
+**Pydantic's default `ValidationError` rendering includes the offending input.** For these schemas
+that input is model output derived from an article body, so a naive
+`raise LLMInvalidStructuredOutput(str(exc))` would have put article-derived text into a log at
+WARNING level. `client._first_error` extracts location + message only. There is a test that feeds a
+distinctive sentence through a schema violation and asserts it does not appear in the error message.
+
+Everything else was already covered: `prompts.context.redact_prompt_for_log` (hard truncate, then
+M1's `redact_secrets`) is the only sanctioned path from a prompt to a log record, and it is used at
+DEBUG only. `llm_calls` has no column that could hold a prompt, and there is a test asserting that.
+
+### Deferred
+
+- **`RankSelectAgent` and `state["selected_ids"]` are M6's.** The synthesis stage already *prefers*
+  `state["selected_ids"]` and falls back to `state["summary_ids"]`; when the selector lands, the key
+  it writes is already the preferred one and the stage does not change. The fallback is the seam.
+- **`root_agent` assembly is M6's.** With the classify stage in place, `FetchExtractAgent` is
+  constructed with `input_key=state_keys.TO_FETCH_IDS` and
+  `eligible_states=acquisition.CLASSIFIED_ELIGIBLE_STATES`; both are constructor arguments and both
+  have integration tests pinning the before and after behaviour.
+- **No Alembic migration was needed.** `article_scores`, `article_summaries`, and `llm_calls` were
+  all in M1's initial schema; verified no drift by migrating a scratch database to head and
+  diffing every table against `Base.metadata`.
+- **Classification batches run sequentially.** 25 batches × a few seconds is inside spec 18's
+  10-minute budget, and it keeps one `Session` on one coroutine. If a real 250-candidate burst turns
+  out to be the long pole, bounding it with a semaphore is the same three lines summarization uses.
+- **Summarization failures are unbounded across runs.** A `fetched` article whose summary keeps
+  being refused is retried every day forever — the `fetch_attempts` ceiling M4 added has no
+  summarization counterpart, and spec 9.2 has no column for one. Acceptable at this scale; revisit
+  if it shows up in `llm_calls`.
+- **No real-Gemini call has been made yet.** `deployment/verify_llm_stages.py` exercises all three
+  stages against a live model against a scratch database; it is written but unrun (three calls,
+  about a cent). The still-open multi-minute Agent Engine invocation test (plan §8) is also
+  untouched — M5's stages complete in milliseconds against `FakeLlm`.
+
 ## Live smoke test against real blogs (2026-07-26, pre-M5)
 
 Pointing the M2–M4 pipeline at a real source list for the first time found six problems in an

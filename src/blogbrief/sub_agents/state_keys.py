@@ -19,17 +19,45 @@ CANDIDATE_IDS = "candidate_ids"
 # consumes in M5.
 TO_CLASSIFY_IDS = "to_classify_ids"
 
+# Written by `ClassifyPreviewsAgent`: BlogBrief `articles.id` values that spec
+# 11.8's fetch rule admitted, i.e. the articles now `prefiltered`. This is what
+# `FetchExtractAgent` consumes once the classify stage sits ahead of it (its
+# `input_key` constructor argument); the articles it rejected are `irrelevant`
+# and appear in no list.
+TO_FETCH_IDS = "to_fetch_ids"
+
 # Written by `FetchExtractAgent`: BlogBrief `articles.id` values that reached
 # `fetched` this run (spec 11.9-11.10) and therefore have a body in SQLite for
-# the summarization stage (M5) to read. IDs only -- the bodies never enter
-# session state (plan §3 rule 3).
+# the summarization stage to read. IDs only -- the bodies never enter session
+# state (plan §3 rule 3).
 FETCHED_IDS = "fetched_ids"
+
+# Written by `SummarizeArticlesAgent`: BlogBrief `articles.id` values that
+# reached `summarized` this run (spec 11.11) and therefore have a row in
+# `article_summaries`. The summaries themselves stay in SQLite.
+SUMMARY_IDS = "summary_ids"
+
+# Written by `RankSelectAgent` (M6, spec 11.12-11.13): the ranked, selected
+# article IDs the synthesis stage must use and only use (spec 11.14). The
+# synthesis stage falls back to `summary_ids` until that stage exists, which is
+# the seam M6 closes.
+SELECTED_IDS = "selected_ids"
 
 # Flat summaries for observability (plan §5) and for LLM stages that render
 # state placeholders into instructions.
 SCAN = "scan"
 DISCOVERY = "discovery"
 FETCH = "fetch"
+SUMMARIZATION = "summarization"
+
+# `output_key` of the two plan §3 LLM stages. `SCORES` holds the classification
+# stage's flat count summary rather than the raw scores: the scores themselves
+# are rows in `article_scores`, and session state carries no payloads (plan §3
+# rule 3). `BRIEF` holds the validated `schemas.DailyBrief` as a dict -- the
+# one structured LLM output that has to travel between stages, because M6's
+# renderer consumes it directly.
+SCORES = "scores"
+BRIEF = "brief"
 
 # ISO-8601 timestamp of when this run's BlogWatcher scan began. Spec 11.4
 # needs it to decide which undated articles were "discovered during the

@@ -4,21 +4,22 @@ As with M3's stages, this class is bookkeeping only. Every decision lives in
 `blogbrief.content.acquisition` and the pure modules beneath it, so the whole
 of spec 11.6-11.10 is testable without an ADK `Runner`.
 
-**Interim input wiring.** Plan §3 puts the preliminary-classification
-`LlmAgent` (spec 11.8) between `CandidateDiscoveryAgent` and this stage; that
-agent is M5's. Until it exists nothing moves an article out of `discovered`,
-so this stage reads:
+**Input wiring.** Plan §3 puts the preliminary-classification stage (spec 11.8)
+between `CandidateDiscoveryAgent` and this one. Which key this stage reads, and
+which article states it will act on, are therefore both constructor arguments:
 
-- `state["to_classify_ids"]` -- M3's output, the articles persisted this run;
-- plus every article already sitting in a resumable state (spec 15.4), which
-  is what makes an interrupted run resume;
+- **Without** the classify stage (the M4 default): `input_key` is
+  `state["to_classify_ids"]` -- M3's output, the articles persisted this run --
+  and `eligible_states` is `acquisition.INTERIM_ELIGIBLE_STATES`, which
+  includes `discovered`, so the pipeline is runnable end to end.
+- **With** it (M5 onward): construct with
+  `input_key=state_keys.TO_FETCH_IDS` and
+  `eligible_states=acquisition.CLASSIFIED_ELIGIBLE_STATES`, so `discovered`
+  articles wait for classification instead of being fetched blind and only the
+  ones spec 11.8's fetch rule admitted are fetched.
 
-and treats `discovered` as eligible via
-`acquisition.INTERIM_ELIGIBLE_STATES`. When M5 lands, its classify stage writes
-the same key (or its own), and this agent is constructed with
-`eligible_states=acquisition.CLASSIFIED_ELIGIBLE_STATES` so `discovered`
-articles wait for classification instead of being fetched blind. No other part
-of this stage changes.
+Either way, every article already sitting in a resumable state (spec 15.4) is
+unioned in, which is what makes an interrupted run resume.
 
 Session state receives article IDs and a flat count summary. Article bodies go
 to `articles.extracted_content` in SQLite and nowhere else (plan §3 rule 3).
@@ -60,6 +61,7 @@ class FetchExtractAgent(IngestionStageAgent):
     _fetcher: ArticleFetcher | None = PrivateAttr(default=None)
     _eligible_states: tuple[str, ...] = PrivateAttr(default=acquisition.INTERIM_ELIGIBLE_STATES)
     _fail_when_all_unprocessable: bool = PrivateAttr(default=True)
+    _input_key: str = PrivateAttr(default=state_keys.TO_CLASSIFY_IDS)
 
     def __init__(
         self,
@@ -69,6 +71,7 @@ class FetchExtractAgent(IngestionStageAgent):
         fetcher: ArticleFetcher | None = None,
         eligible_states: Sequence[str] | None = None,
         fail_when_all_unprocessable: bool = True,
+        input_key: str = state_keys.TO_CLASSIFY_IDS,
     ) -> None:
         """
         Args:
@@ -78,9 +81,12 @@ class FetchExtractAgent(IngestionStageAgent):
                 stay entirely offline. When omitted, one is built from
                 configuration per invocation and closed again afterwards.
             eligible_states: Overrides which `articles.status` values may be
-                acquired; see the module docstring on interim wiring.
+                acquired; see the module docstring on input wiring.
             fail_when_all_unprocessable: Spec 11.6's escalation. Off, a pass in
                 which every article failed still returns normally.
+            input_key: Which session-state key holds this run's article IDs.
+                `state_keys.TO_FETCH_IDS` once the classify stage runs ahead of
+                this one; see the module docstring.
         """
         super().__init__(deps=deps, name=name)
         self._fetcher = fetcher
@@ -88,11 +94,12 @@ class FetchExtractAgent(IngestionStageAgent):
             eligible_states if eligible_states is not None else acquisition.INTERIM_ELIGIBLE_STATES
         )
         self._fail_when_all_unprocessable = fail_when_all_unprocessable
+        self._input_key = input_key
 
     async def _run_async_impl(self, ctx: InvocationContext) -> AsyncGenerator[Event, None]:
         state = ctx.session.state
         run_id = self._activate_run(state)
-        article_ids = _coerce_id_list(state.get(state_keys.TO_CLASSIFY_IDS))
+        article_ids = _coerce_id_list(state.get(self._input_key))
 
         _logger.info(
             "content stage starting: %s article(s) from the previous stage, eligible states=%s",

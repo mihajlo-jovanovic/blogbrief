@@ -69,8 +69,22 @@ LLM_OPERATION_SYNTHESIS = "synthesis"
 LLM_CALL_STATUS_SUCCEEDED = "succeeded"
 LLM_CALL_STATUS_FAILED = "failed"
 
-# Supported LLM providers (MVP: OpenAI only, per spec section 2.2)
-SUPPORTED_LLM_PROVIDERS: tuple[str, ...] = ("openai",)
+# Supported LLM providers. Spec 2.2 names OpenAI, but IMPLEMENTATION_PLAN §2
+# supersedes that: the deployed pipeline calls Gemini on Vertex AI through
+# ADK's native model path (no key, ADC, validated in M0). `openai` stays
+# accepted -- it is still reachable through ADK's `LiteLlm` model class, and
+# retiring the value would invalidate every existing `sources.yaml`.
+#
+# The value is a label, not a dispatch key: which implementation is used is
+# decided by the model *string* (`llm.classification_model` and friends) via
+# ADK's `LLMRegistry`. This field's only job is to be stored on
+# `article_scores.provider`, `article_summaries.provider`, and
+# `llm_calls.provider` (spec 9.2), so a stored score says which vendor produced
+# it.
+LLM_PROVIDER_GOOGLE = "google"
+LLM_PROVIDER_OPENAI = "openai"
+
+SUPPORTED_LLM_PROVIDERS: tuple[str, ...] = (LLM_PROVIDER_GOOGLE, LLM_PROVIDER_OPENAI)
 
 # Network
 DEFAULT_ALLOWED_SCHEMES: tuple[str, ...] = ("https", "http")

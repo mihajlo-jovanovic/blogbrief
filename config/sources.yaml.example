@@ -69,7 +69,20 @@ processing:
   retry_backoff_seconds: 2
 
 llm:
-  provider: openai
+  # `provider` is a label stored on every score, summary, and llm_calls row
+  # (spec 9.2) -- which vendor produced it. It does not choose an
+  # implementation: the model *strings* below do, through ADK's LLMRegistry.
+  # A bare Gemini model string ("gemini-2.5-pro") routes through ADK's native
+  # Gemini path, which on Vertex uses ADC -- no API key, no secret.
+  # Supported values: google, openai.
+  provider: google
+  # Set these to Gemini model names, e.g.:
+  #   export BLOGBRIEF_CLASSIFICATION_MODEL=gemini-2.5-flash
+  #   export BLOGBRIEF_SUMMARIZATION_MODEL=gemini-2.5-pro
+  #   export BLOGBRIEF_SYNTHESIS_MODEL=gemini-2.5-pro
+  # and, for Vertex rather than the Gemini API:
+  #   export GOOGLE_GENAI_USE_VERTEXAI=true
+  #   export GOOGLE_CLOUD_PROJECT=<project>  GOOGLE_CLOUD_LOCATION=us-central1
   classification_model: ${BLOGBRIEF_CLASSIFICATION_MODEL}
   summarization_model: ${BLOGBRIEF_SUMMARIZATION_MODEL}
   synthesis_model: ${BLOGBRIEF_SYNTHESIS_MODEL}

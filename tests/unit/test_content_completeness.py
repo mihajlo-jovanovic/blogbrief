@@ -172,10 +172,21 @@ def test_ordinary_prose_with_a_few_links_is_not_navigation() -> None:
 
 
 def test_a_plain_text_body_of_short_lines_is_navigation() -> None:
-    """Without markup, clause 4 falls back to line shape."""
-    text = "\n".join(f"- Item {i} heading" for i in range(1, 80))
+    """Without markup, clause 4 falls back to line shape.
+
+    The body has to clear the 250-word floor for clause 4 to be reached at all:
+    a shorter index page is rejected by clause 1 first, so a body of a few dozen
+    tiny lines would exercise nothing here. This is the realistic shape -- a long
+    archive listing, which is exactly what a feedless index page looks like.
+    """
+    text = "\n".join(f"- Item {i} about distributed systems consistency" for i in range(1, 70))
+
+    assert count_words(text) > CompletenessPolicy().minimum_words
     assert is_navigation_like(text) is True
-    assert assess_completeness(text).reason in (REASON_NAVIGATION, REASON_TOO_SHORT)
+
+    verdict = assess_completeness(text)
+    assert verdict.complete is False
+    assert verdict.reason == REASON_NAVIGATION
 
 
 def test_a_short_body_of_few_lines_is_not_judged_by_line_shape() -> None:

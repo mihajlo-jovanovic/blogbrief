@@ -23,6 +23,7 @@ from blogbrief.db.repositories import upsert_sources
 from blogbrief.ingestion.discovery import (
     SKIP_ALREADY_KNOWN,
     SKIP_BEFORE_SINCE,
+    SKIP_DUPLICATE_IN_BATCH,
     SKIP_NOT_RECENT,
     SKIP_OUTSIDE_BACKFILL_WINDOW,
     SKIP_SOURCE_DISABLED,
@@ -1027,6 +1028,63 @@ def test_duplicate_canonical_urls_within_one_batch_collapse(
         )
 
     assert outcome.candidate_count == 1
+    assert outcome.skipped[SKIP_DUPLICATE_IN_BATCH] == 1
+
+
+def test_the_same_article_reported_by_two_sources_collapses_to_one_candidate(
+    session_factory: Callable[[], Session], tmp_path: Path
+) -> None:
+    """`articles.canonical_url` is unique, so a syndicated post -- one URL
+    carried by two configured sources' feeds, a guest post, a company blog
+    mirroring its engineering blog -- must yield a single candidate.
+
+    The duplicate check is deliberately batch-wide rather than per-source: the
+    key it protects is global. Attribution follows BlogWatcher's id order, which
+    is stable across runs over the same data.
+    """
+    config = _config(tmp_path)
+    published = _iso(NOW - timedelta(days=1))
+    shared_url = "https://alpha.example/syndicated"
+    articles = [
+        _article(1, blog="alpha", url=shared_url, published=published),
+        _article(2, blog="beta", url=f"{shared_url}?utm_source=beta", published=published),
+    ]
+
+    with session_factory() as session:
+        run = _prepare(session, config, previous_success=True)
+        outcome = discover_candidates(
+            session, articles, config=config, run=run, now=NOW, scan_started_at=SCAN_STARTED_AT
+        )
+
+    assert _canonical_urls(outcome) == [shared_url]
+    assert outcome.candidates[0].source_id == "alpha"
+    assert outcome.skipped[SKIP_DUPLICATE_IN_BATCH] == 1
+
+
+def test_a_known_article_stays_known_when_a_different_source_reports_it(
+    session_factory: Callable[[], Session], tmp_path: Path
+) -> None:
+    """The already-known check is keyed on the URL, not on the pair of URL and
+    source, so a second source picking up an article BlogBrief already holds
+    does not re-ingest it under its own `source_id`.
+    """
+    config = _config(tmp_path)
+    shared_url = "https://alpha.example/syndicated"
+
+    with session_factory() as session:
+        run = _prepare(session, config, previous_success=True)
+        _store_article(session, run, canonical_url=shared_url, source_id="alpha")
+        outcome = discover_candidates(
+            session,
+            [_article(2, blog="beta", url=shared_url, published=_iso(NOW - timedelta(days=1)))],
+            config=config,
+            run=run,
+            now=NOW,
+            scan_started_at=SCAN_STARTED_AT,
+        )
+
+    assert outcome.candidate_count == 0
+    assert outcome.skipped[SKIP_ALREADY_KNOWN] == 1
 
 
 def test_unparseable_timestamps_degrade_to_unknown(
@@ -1058,12 +1116,26 @@ def test_unparseable_timestamps_degrade_to_unknown(
 def test_candidates_come_out_newest_first(
     session_factory: Callable[[], Session], tmp_path: Path
 ) -> None:
-    """Deterministic ordering: two runs over identical data must agree."""
+    """Deterministic ordering: two runs over identical data must agree.
+
+    The same-date group is the part that matters. Real feeds date several posts
+    to the same day constantly, and a scraped source shares one timestamp across
+    its whole batch, so a tie is the common case rather than the exotic one.
+    The tie-break is the BlogWatcher id **ascending**, because BlogWatcher
+    inserts a scan's articles in page/feed order and both feeds and index pages
+    list newest-first -- the same rule `_apply_unknown_date_limit` uses, and the
+    two must agree or the capped set comes out ordered differently from an
+    uncapped one.
+    """
     config = _config(tmp_path)
+    same_day = _iso(NOW - timedelta(days=1))
+    # Deliberately shuffled on input, and the tied ids are not contiguous.
     articles = [
+        _article(5, published=same_day),
         _article(1, published=_iso(NOW - timedelta(days=3))),
-        _article(2, published=_iso(NOW - timedelta(days=1))),
+        _article(6, published=same_day),
         _article(3, published=_iso(NOW - timedelta(days=2))),
+        _article(2, published=same_day),
     ]
 
     with session_factory() as session:
@@ -1078,10 +1150,52 @@ def test_candidates_come_out_newest_first(
         )
 
     assert _canonical_urls(outcome) == [
+        # The day-old group, newest-first within itself: lowest id first.
         "https://alpha.example/post-2",
+        "https://alpha.example/post-5",
+        "https://alpha.example/post-6",
         "https://alpha.example/post-3",
         "https://alpha.example/post-1",
     ]
+
+
+def test_the_ordering_tie_break_matches_the_undated_cap(
+    session_factory: Callable[[], Session], tmp_path: Path
+) -> None:
+    """The final ordering and the per-source cap must rank a tied batch the same
+    way, or capping would keep one set of articles and order it by another rule.
+
+    Exercised on the shape that produced the original bug: a scraped source,
+    every article undated, one shared `discovered_at` for the whole scan.
+    """
+    batch_discovered_at = _iso(NOW - timedelta(minutes=1))
+    articles = [_article(index, discovered=batch_discovered_at) for index in (7, 3, 9, 1, 5)]
+
+    with session_factory() as session:
+        uncapped_config = _config(tmp_path, unknown_date_limit_per_source=10)
+        run = _prepare(session, uncapped_config, previous_success=False)
+        uncapped = discover_candidates(
+            session,
+            articles,
+            config=uncapped_config,
+            run=run,
+            now=NOW,
+            scan_started_at=SCAN_STARTED_AT,
+        )
+        capped = discover_candidates(
+            session,
+            articles,
+            config=_config(tmp_path, unknown_date_limit_per_source=3),
+            run=run,
+            now=NOW,
+            scan_started_at=SCAN_STARTED_AT,
+        )
+
+    assert _canonical_urls(uncapped) == [
+        f"https://alpha.example/post-{index}" for index in (1, 3, 5, 7, 9)
+    ]
+    # The cap keeps a prefix of that same ordering -- the newest three.
+    assert _canonical_urls(capped) == _canonical_urls(uncapped)[:3]
 
 
 def test_no_articles_is_not_an_error(
