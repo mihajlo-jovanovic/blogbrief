@@ -37,11 +37,17 @@ FETCHED_IDS = "fetched_ids"
 # `article_summaries`. The summaries themselves stay in SQLite.
 SUMMARY_IDS = "summary_ids"
 
-# Written by `RankSelectAgent` (M6, spec 11.12-11.13): the ranked, selected
-# article IDs the synthesis stage must use and only use (spec 11.14). The
-# synthesis stage falls back to `summary_ids` until that stage exists, which is
-# the seam M6 closes.
+# Written by `RankSelectAgent` (spec 11.12-11.13): the selected article IDs, in
+# spec 11.13's rank order, which the synthesis stage must use and only use
+# (spec 11.14) and which the renderer places into the report. The synthesis
+# stage still falls back to `summary_ids` when this key is absent, which is how
+# it can be driven on its own.
 SELECTED_IDS = "selected_ids"
+
+# Written by `RenderReportAgent`: the path of the Markdown file it wrote
+# (spec 11.15). A filesystem path, not article content -- what `blogbrief run`
+# prints and what M7's `PushStateAgent` will upload.
+REPORT_PATH = "report_path"
 
 # Flat summaries for observability (plan §5) and for LLM stages that render
 # state placeholders into instructions.
@@ -49,6 +55,8 @@ SCAN = "scan"
 DISCOVERY = "discovery"
 FETCH = "fetch"
 SUMMARIZATION = "summarization"
+SELECTION = "selection"
+REPORT = "report"
 
 # `output_key` of the two plan §3 LLM stages. `SCORES` holds the classification
 # stage's flat count summary rather than the raw scores: the scores themselves

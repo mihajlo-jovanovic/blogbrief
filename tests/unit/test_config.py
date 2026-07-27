@@ -175,6 +175,31 @@ paths:
     assert any("must not be the same file" in error for error in excinfo.value.errors)
 
 
+def test_llm_request_timeout_defaults_to_the_measured_ceiling(tmp_path: Path) -> None:
+    """Incident 2026-07-27: a run with no per-call ceiling hung forever. The
+    default has to exist without anyone writing it into their YAML."""
+    config = load_config(_write(tmp_path, _VALID_YAML))
+    assert config.llm.request_timeout_seconds == 120
+
+
+def test_load_config_rejects_a_non_positive_llm_request_timeout(tmp_path: Path) -> None:
+    broken = "version: 1\nllm:\n  request_timeout_seconds: 0\n"
+    with pytest.raises(ConfigValidationError) as excinfo:
+        load_config(_write(tmp_path, broken))
+
+    assert any(
+        "llm.request_timeout_seconds must be positive" in error for error in excinfo.value.errors
+    )
+
+
+def test_the_llm_and_processing_timeouts_are_separate_knobs(tmp_path: Path) -> None:
+    """`processing.request_timeout_seconds` bounds an article HTTP fetch (30s);
+    a `gemini-2.5-pro` summary call legitimately runs 15-25s, so the two cannot
+    share a number."""
+    config = load_config(_write(tmp_path, _VALID_YAML))
+    assert config.processing.request_timeout_seconds != config.llm.request_timeout_seconds
+
+
 def test_load_config_extra_field_rejected(tmp_path: Path) -> None:
     broken = "version: 1\nnot_a_real_top_level_field: true\n"
     with pytest.raises(ConfigValidationError):

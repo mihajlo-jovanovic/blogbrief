@@ -132,12 +132,19 @@ class SummarizeArticlesAgent(IngestionStageAgent):
     async def _summarize(
         self, run_id: str, article_ids: list[str] | None
     ) -> SummarizationOutcome:
-        """One transaction around the whole pass.
+        """One session for the pass, but *one transaction per article*.
 
-        The session is held across `await` points. That is safe here for the
-        same reason it is in the classify stage -- the fan-out is coroutines on
-        one event loop, and `summarize_articles` does every database write on
-        the calling coroutine, after the concurrent phase has finished.
+        Not one transaction around the whole pass: since 2026-07-27
+        `summarize_articles` commits each article as its call returns, so a run
+        killed mid-stage keeps the summaries it already produced (spec 15.4).
+        `session_scope`'s own commit/rollback still bounds whatever the stage
+        had not yet committed when it stopped.
+
+        The session is held across `await` points. That is safe because the
+        fan-out is coroutines on one event loop and every write happens in a
+        stretch of code with no `await` in it -- see `llm.summarization`'s
+        module docstring, which is where that invariant is stated and must be
+        preserved.
         """
         client = self._resolve_client()
         with self.deps.session_scope() as session:

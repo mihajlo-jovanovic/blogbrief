@@ -13,10 +13,12 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from google.adk.models.base_llm import BaseLlm
 from google.adk.models.llm_request import LlmRequest
 from google.adk.models.llm_response import LlmResponse
 from google.genai import errors as genai_errors
 from google.genai import types as genai_types
+from pydantic import PrivateAttr
 
 from blogbrief import constants
 from blogbrief.config import UnresolvedPlaceholder
@@ -31,6 +33,8 @@ from blogbrief.errors import (
     LLMTransientProviderError,
 )
 from blogbrief.llm.client import (
+    DEFAULT_REQUEST_TIMEOUT_SECONDS,
+    RETRYABLE_ERRORS,
     CallOutcome,
     StructuredLlmClient,
     classify_provider_error,
@@ -403,6 +407,165 @@ def test_retries_give_up_and_report_the_last_error() -> None:
     )
     assert isinstance(outcome.error, LLMRateLimited)
     assert outcome.record.attempts == 3
+
+
+# ---------------------------------------------------------------------------
+# Per-call timeout (incident 2026-07-27)
+#
+# The whole offline suite could not have caught the original bug: `FakeLlm`
+# always answers, so no test ever produced an await that does not return. These
+# use a model that deliberately never answers.
+# ---------------------------------------------------------------------------
+
+
+class HangingLlm(BaseLlm):
+    """A `BaseLlm` whose call never resolves -- the 2026-07-27 failure mode.
+
+    A network interruption that kills an in-flight HTTPS connection without a
+    reset looks exactly like this from the application's side: the await simply
+    never returns. `hang_first` lets a test hang some attempts and answer the
+    rest, which is how the retry path is exercised.
+    """
+
+    model: str = "fake/hanging-model"
+    hang_first: int = -1
+    """How many attempts hang; -1 hangs forever."""
+
+    _attempts: int = PrivateAttr(default=0)
+    _cancelled: int = PrivateAttr(default=0)
+
+    @classmethod
+    def supported_models(cls) -> list[str]:
+        return []
+
+    @property
+    def attempts(self) -> int:
+        return self._attempts
+
+    @property
+    def cancelled(self) -> int:
+        """How many hanging attempts `asyncio.wait_for` actually tore down."""
+        return self._cancelled
+
+    async def generate_content_async(self, llm_request: LlmRequest, stream: bool = False):
+        self._attempts += 1
+        if self.hang_first < 0 or self._attempts <= self.hang_first:
+            try:
+                await asyncio.Event().wait()  # never set: the incident, exactly
+            except asyncio.CancelledError:
+                self._cancelled += 1
+                raise
+        async for response in FakeLlm().generate_content_async(llm_request, stream=stream):
+            yield response
+
+
+async def _no_sleep(seconds: float) -> None:
+    return None
+
+
+def test_a_call_that_never_returns_is_bounded_by_the_timeout() -> None:
+    """Without this the awaits from 2026-07-27 hang forever, and spec 13.2's
+    retry logic never fires because it only ever sees calls that return."""
+    model = HangingLlm()
+    outcome = call(client(model, request_timeout_seconds=0.05))
+
+    assert not outcome.ok
+    assert model.attempts == 1
+
+
+def test_a_timed_out_call_maps_onto_the_retryable_timeout_category() -> None:
+    """Spec 13.3's `LLM_TIMEOUT`, which spec 15.3 lists as retryable -- so the
+    *existing* retry machinery handles it with no new code path."""
+    outcome = call(client(HangingLlm(), request_timeout_seconds=0.05))
+
+    assert isinstance(outcome.error, LLMTimeout)
+    assert isinstance(outcome.error, RETRYABLE_ERRORS)
+    assert outcome.record.error_code == "LLM_TIMEOUT"
+
+
+def test_a_timed_out_call_is_retried_per_the_bounded_retry_policy() -> None:
+    sleeps: list[float] = []
+
+    async def sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    model = HangingLlm()
+    outcome = call(
+        client(
+            model,
+            request_timeout_seconds=0.02,
+            retry_count=2,
+            retry_backoff_seconds=1.0,
+            sleep=sleep,
+        )
+    )
+
+    assert model.attempts == 3, "the timeout is per attempt, not per call"
+    assert sleeps == [1.0, 2.0]
+    assert outcome.record.attempts == 3
+    assert not outcome.ok
+
+
+def test_a_timed_out_call_is_recorded_as_a_failed_llm_call() -> None:
+    """The ordinary refusal path: one `llm_calls`-shaped record, status
+    `failed`, latency measured -- no bespoke bookkeeping for timeouts."""
+    outcome = call(client(HangingLlm(), request_timeout_seconds=0.05))
+
+    assert outcome.record.status == constants.LLM_CALL_STATUS_FAILED
+    assert outcome.record.operation == constants.LLM_OPERATION_CLASSIFICATION
+    assert outcome.record.attempts == 1
+    assert outcome.record.latency_ms >= 0
+    assert outcome.record.input_tokens is None
+
+
+def test_the_hanging_attempt_is_cancelled_rather_than_left_running() -> None:
+    """`asyncio.wait_for` tears the attempt down, so a dead connection does not
+    keep occupying one of `summarization_concurrency`'s slots."""
+    model = HangingLlm()
+    call(client(model, request_timeout_seconds=0.05))
+    assert model.cancelled == 1
+
+
+def test_a_transient_hang_recovers_on_the_retry() -> None:
+    model = HangingLlm(hang_first=1)
+    outcome = call(
+        client(
+            model,
+            request_timeout_seconds=0.05,
+            retry_count=1,
+            retry_backoff_seconds=0.0,
+            sleep=_no_sleep,
+        )
+    )
+    assert outcome.ok
+    assert model.attempts == 2
+
+
+def test_a_client_is_bounded_by_default() -> None:
+    """The incident was a missing default, not a missing feature: a client
+    built without saying anything about timeouts still gets one."""
+    assert client(FakeLlm()).request_timeout_seconds == DEFAULT_REQUEST_TIMEOUT_SECONDS
+    assert DEFAULT_REQUEST_TIMEOUT_SECONDS == 120
+
+
+def test_the_timeout_can_be_disabled_explicitly() -> None:
+    assert client(FakeLlm(), request_timeout_seconds=None).request_timeout_seconds is None
+    assert client(FakeLlm(), request_timeout_seconds=0).request_timeout_seconds is None
+
+
+def test_from_config_wires_the_llm_request_timeout(tmp_path: Path) -> None:
+    config = make_llm_config(
+        tmp_path,
+        llm={
+            "provider": "google",
+            "classification_model": "gemini-2.5-pro",
+            "request_timeout_seconds": 45,
+        },
+    )
+    built = StructuredLlmClient.from_config(
+        config, constants.LLM_OPERATION_CLASSIFICATION, model=FakeLlm()
+    )
+    assert built.request_timeout_seconds == 45.0
 
 
 # ---------------------------------------------------------------------------

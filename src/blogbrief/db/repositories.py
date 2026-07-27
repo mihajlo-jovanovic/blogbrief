@@ -9,12 +9,14 @@ them.
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from blogbrief import constants
 from blogbrief.blogwatcher.sync import source_config_hash
 from blogbrief.config import Config
 from blogbrief.content.canonical_url import canonicalize_url
@@ -228,6 +230,33 @@ def upsert_article_summary(
     row.updated_at = timestamp
     session.flush()
     return row
+
+
+def best_full_content_scores(
+    session: Session, article_ids: Sequence[str]
+) -> dict[str, ArticleScoreRow]:
+    """The one full-content score per article that later stages should use.
+
+    `uq_article_scores_identity` includes `prompt_version`, so an article
+    re-scored under a bumped prompt (spec 13.4) has more than one row. The
+    newest is the one that matters; ties fall back to the highest score, so the
+    choice is deterministic and both the synthesis input (spec 11.14) and the
+    selector (spec 11.13) see the same number.
+    """
+    if not article_ids:
+        return {}
+
+    rows = session.scalars(
+        select(ArticleScoreRow).where(
+            ArticleScoreRow.article_id.in_(set(article_ids)),
+            ArticleScoreRow.stage == constants.SCORE_STAGE_FULL_CONTENT,
+        )
+    ).all()
+
+    best: dict[str, ArticleScoreRow] = {}
+    for row in sorted(rows, key=lambda r: (r.created_at, r.final_score)):
+        best[row.article_id] = row
+    return best
 
 
 def record_llm_call(

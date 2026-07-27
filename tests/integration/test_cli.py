@@ -100,9 +100,15 @@ def test_validate_via_main_prints_every_collected_error(
     assert "provider 'not-a-real-provider' is not supported" in stderr
 
 
-@pytest.mark.parametrize("command", ["run"])
-def test_unimplemented_commands_exit_nonzero_without_faking_success(command: str) -> None:
-    result = runner.invoke(cli_app, [command])
+def test_every_documented_command_is_implemented() -> None:
+    """`run` was the last stub; M6 implemented it (see `test_cli_run.py`).
 
-    assert result.exit_code == constants.EXIT_OTHER_FAILURE
-    assert "not implemented" in result.stderr
+    Kept as a guard: a command that silently regressed to a stub, or one added
+    to spec 14 without an implementation, fails here.
+    """
+    result = runner.invoke(cli_app, ["--help"])
+
+    assert result.exit_code == constants.EXIT_SUCCESS
+    for command in ("validate", "sync", "run", "sources"):
+        assert command in result.stdout
+        assert "not implemented" not in runner.invoke(cli_app, [command, "--help"]).stdout

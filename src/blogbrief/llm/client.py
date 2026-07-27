@@ -71,6 +71,12 @@ _logger = get_logger("llm.client")
 
 SchemaT = TypeVar("SchemaT", bound=BaseModel)
 
+# The default is the constant rather than `None` so that a client built by hand
+# -- which is what every test and every future caller does -- is bounded unless
+# it deliberately opts out. The 2026-07-27 incident was a missing default, not a
+# missing feature.
+DEFAULT_REQUEST_TIMEOUT_SECONDS: float = float(constants.DEFAULT_LLM_REQUEST_TIMEOUT_SECONDS)
+
 # Spec 13.2: "retry transient provider failures according to application
 # policy; do not retry invalid content indefinitely". Invalid structured output
 # is therefore absent from this set -- a schema the model cannot satisfy will
@@ -227,6 +233,7 @@ class StructuredLlmClient:
         temperature: float = 0.0,
         retry_count: int = 0,
         retry_backoff_seconds: float = 0.0,
+        request_timeout_seconds: float | None = DEFAULT_REQUEST_TIMEOUT_SECONDS,
         sleep: Callable[[float], Awaitable[None]] | None = None,
     ) -> None:
         """
@@ -240,6 +247,11 @@ class StructuredLlmClient:
             retry_count/retry_backoff_seconds: `processing.retry_count` and
                 `processing.retry_backoff_seconds`, applied to transient
                 provider failures only (spec 13.2).
+            request_timeout_seconds: `llm.request_timeout_seconds` -- the
+                wall-clock ceiling on *one attempt*. `None` disables it, which
+                is the pre-2026-07-27 behaviour and is only ever what a test
+                wants; see `_generate_bounded` for why a live run must not run
+                without it.
             sleep: The backoff seam. Tests pass a recorder so the retry
                 schedule is asserted without waiting for it.
         """
@@ -248,6 +260,11 @@ class StructuredLlmClient:
         self._temperature = temperature
         self._retry_count = max(0, retry_count)
         self._retry_backoff_seconds = max(0.0, retry_backoff_seconds)
+        self._request_timeout_seconds = (
+            None
+            if request_timeout_seconds is None or request_timeout_seconds <= 0
+            else float(request_timeout_seconds)
+        )
         self._sleep = sleep or asyncio.sleep
 
     @classmethod
@@ -265,6 +282,7 @@ class StructuredLlmClient:
             temperature=config.llm.temperature,
             retry_count=config.processing.retry_count,
             retry_backoff_seconds=float(config.processing.retry_backoff_seconds),
+            request_timeout_seconds=float(config.llm.request_timeout_seconds),
             sleep=None,
         )
 
@@ -275,6 +293,10 @@ class StructuredLlmClient:
     @property
     def provider(self) -> str:
         return self._provider
+
+    @property
+    def request_timeout_seconds(self) -> float | None:
+        return self._request_timeout_seconds
 
     async def call(
         self,
@@ -303,7 +325,7 @@ class StructuredLlmClient:
             request = self._build_request(system_instruction, payload, output_schema)
             started = time.monotonic()
             try:
-                response = await self._generate(request)
+                response = await self._generate_bounded(request)
                 latency_ms = _elapsed_ms(started)
                 input_tokens, output_tokens = _tokens(response)
                 parsed = _parse(response, output_schema)
@@ -397,6 +419,35 @@ class StructuredLlmClient:
         # `LlmAgent` flow sets them (`models/llm_request.py:set_output_schema`).
         request.set_output_schema(output_schema)
         return request
+
+    async def _generate_bounded(self, request: LlmRequest) -> LlmResponse:
+        """`_generate` under a wall-clock ceiling, per attempt.
+
+        The 2026-07-27 incident: a network-level interruption killed three
+        in-flight HTTPS connections without a reset, and because nothing here
+        bounded the await, the three summarization slots stayed parked forever.
+        Spec 13.2's retry policy could not help -- it only ever sees a call that
+        *returns*, and these never did.
+
+        `asyncio.wait_for` cancels the inner coroutine on expiry, so the
+        abandoned connection does not keep a slot; the resulting `TimeoutError`
+        is remapped to spec 13.3's `LLM_TIMEOUT`, which is already in
+        `RETRYABLE_ERRORS`. So a timeout retries like any other transient
+        failure and, once the budget is spent, is recorded in `llm_calls` as a
+        failed call with `error_code='LLM_TIMEOUT'` by the ordinary path -- no
+        new failure mode, and none of `call`'s bookkeeping is bypassed.
+        """
+        if self._request_timeout_seconds is None:
+            return await self._generate(request)
+        try:
+            return await asyncio.wait_for(
+                self._generate(request), timeout=self._request_timeout_seconds
+            )
+        except TimeoutError as exc:
+            raise LLMTimeout(
+                f"the model did not respond within {self._request_timeout_seconds:g}s "
+                f"(llm.request_timeout_seconds)"
+            ) from exc
 
     async def _generate(self, request: LlmRequest) -> LlmResponse:
         """Run one non-streaming turn and return its final response."""
@@ -554,6 +605,7 @@ def usage_from_metadata(usage: Any) -> tuple[int | None, int | None]:
 
 
 __all__ = [
+    "DEFAULT_REQUEST_TIMEOUT_SECONDS",
     "MODEL_FIELDS",
     "RETRYABLE_ERRORS",
     "CallOutcome",

@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Callable
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
@@ -25,7 +26,7 @@ from blogbrief.db.models import ArticleScore as ArticleScoreRow
 from blogbrief.db.models import LLMCall as LLMCallRow
 from blogbrief.llm.classification import ClassificationOutcome, classify_previews
 from blogbrief.llm.client import StructuredLlmClient
-from blogbrief.llm.fake import FakeLlm, article_ids_in
+from blogbrief.llm.fake import FakeLlm, article_ids_in, deterministic_responder
 from blogbrief.prompts import classify as classify_prompt
 from blogbrief.schemas import ArticleScore, ClassificationBatch
 from tests.llm_helpers import NOW, add_articles, make_llm_config, seed_run
@@ -487,3 +488,209 @@ def test_the_prompt_carries_the_source_name_tags_and_excerpt_from_sqlite(
     assert "Chunking is the whole game" in payload
     assert "Example Engineering [backend, ml]" in payload
     assert "A short teaser about chunking." in payload
+
+
+# ---------------------------------------------------------------------------
+# Durable progress (incident 2026-07-27)
+#
+# Sequential batches, so there is no concurrency question here -- only
+# durability. A real run classifies ~25 batches back to back, and losing
+# batches 1-19 because batch 20 died is the same bug the summarization stage
+# actually hit.
+# ---------------------------------------------------------------------------
+
+
+class ProcessKilled(BaseException):
+    """Stands in for the SIGINT that ended the 2026-07-27 run.
+
+    A `BaseException`: anything deriving from `Exception` is absorbed by the
+    client into an ordinary failed `CallOutcome`, which is a *handled* batch
+    failure and therefore not what is being tested here.
+    """
+
+
+def crash_after_batches(count: int) -> Callable[[LlmRequest], Any]:
+    """Answer `count` batches, then die on every batch after."""
+    answered = 0
+
+    def responder(request: LlmRequest) -> Any:
+        nonlocal answered
+        if answered >= count:
+            return ProcessKilled("killed mid-stage")
+        answered += 1
+        payload = "\n".join(
+            part.text or "" for content in request.contents for part in content.parts or ()
+        )
+        return ClassificationBatch(
+            scores=[
+                ArticleScore(
+                    article_id=article_id,
+                    topics=["rag"],
+                    relevance=0.9,
+                    technical_depth=0.8,
+                    commentary_value=0.4,
+                    practical_value=0.7,
+                    novelty=0.5,
+                    fetch_full_text=True,
+                    reason="committed before the kill",
+                )
+                for article_id in article_ids_in(payload)
+            ]
+        )
+
+    return responder
+
+
+def run_stage_until_killed(
+    session_factory: Callable[[], Session],
+    *,
+    config: Config,
+    client: StructuredLlmClient,
+    run_id: str,
+    **kwargs: Any,
+) -> None:
+    """Drive the stage through a session scoped exactly like the real one."""
+
+    async def go() -> None:
+        session = session_factory()
+        try:
+            await classify_previews(
+                session, config=config, client=client, run_id=run_id, now=NOW, **kwargs
+            )
+            session.commit()
+        except BaseException:
+            session.rollback()
+            raise
+        finally:
+            session.close()
+
+    asyncio.run(go())
+
+
+def test_batches_completed_before_a_kill_survive_the_rollback(
+    session_factory, config, run_id
+) -> None:
+    # `classification_batch_size` is 2 in the test config, so six articles are
+    # three batches; the third one dies.
+    ids = add_articles(session_factory, run_id, *({"slug": f"a{i}"} for i in range(6)))
+
+    with pytest.raises(ProcessKilled):
+        run_stage_until_killed(
+            session_factory,
+            config=config,
+            client=a_client(FakeLlm(responder=crash_after_batches(2))),
+            run_id=run_id,
+        )
+
+    scored = {row.article_id for row in scores_of(session_factory)}
+    assert len(scored) == 4
+    assert all(
+        article(session_factory, i).status == constants.ARTICLE_STATE_PREFILTERED for i in ids[:4]
+    )
+    assert all(
+        article(session_factory, i).status == constants.ARTICLE_STATE_DISCOVERED for i in ids[4:]
+    )
+
+
+def test_the_telemetry_of_completed_batches_survives_a_kill(
+    session_factory, config, run_id
+) -> None:
+    add_articles(session_factory, run_id, *({"slug": f"a{i}"} for i in range(6)))
+
+    with pytest.raises(ProcessKilled):
+        run_stage_until_killed(
+            session_factory,
+            config=config,
+            client=a_client(FakeLlm(responder=crash_after_batches(2))),
+            run_id=run_id,
+        )
+
+    with session_factory() as session:
+        calls = list(session.scalars(select(LLMCallRow)).all())
+    assert len(calls) == 2
+    assert {row.article_count for row in calls} == {2}
+
+
+def test_a_re_run_after_a_kill_classifies_only_what_is_left(
+    session_factory, config, run_id
+) -> None:
+    """Spec 15.4: a classified article is no longer `discovered`, so the state
+    filter alone makes the re-run do exactly the remaining work."""
+    ids = add_articles(session_factory, run_id, *({"slug": f"a{i}"} for i in range(6)))
+    with pytest.raises(ProcessKilled):
+        run_stage_until_killed(
+            session_factory,
+            config=config,
+            client=a_client(FakeLlm(responder=crash_after_batches(2))),
+            run_id=run_id,
+        )
+
+    resumed = FakeLlm()
+    outcome = run_stage(session_factory, config=config, client=a_client(resumed), run_id=run_id)
+
+    assert outcome.considered == 2
+    assert resumed.call_count == 1, "one batch of the two survivors, not four batches"
+    assert set(article_ids_in("\n".join(resumed.payloads))) == set(ids[4:])
+
+
+def test_a_kill_then_a_re_run_leaves_no_duplicate_preview_scores(
+    session_factory, config, run_id
+) -> None:
+    ids = add_articles(session_factory, run_id, *({"slug": f"a{i}"} for i in range(6)))
+    with pytest.raises(ProcessKilled):
+        run_stage_until_killed(
+            session_factory,
+            config=config,
+            client=a_client(FakeLlm(responder=crash_after_batches(2))),
+            run_id=run_id,
+        )
+    run_stage(session_factory, config=config, client=a_client(), run_id=run_id)
+
+    scored = [row.article_id for row in scores_of(session_factory)]
+    assert sorted(scored) == sorted(ids)
+    assert len(scored) == len(set(scored))
+
+
+def test_each_batch_is_committed_before_the_next_one_starts(
+    session_factory, config, run_id
+) -> None:
+    add_articles(session_factory, run_id, *({"slug": f"a{i}"} for i in range(6)))
+    visible: list[int] = []
+
+    def responder(request: LlmRequest) -> Any:
+        with session_factory() as observer:
+            visible.append(len(list(observer.scalars(select(ArticleScoreRow)).all())))
+        return deterministic_responder(request)
+
+    run_stage(
+        session_factory,
+        config=config,
+        client=a_client(FakeLlm(responder=responder)),
+        run_id=run_id,
+    )
+    assert visible == [0, 2, 4], f"batches must land as they go, saw {visible}"
+
+
+def test_each_batch_row_is_stamped_when_that_batch_finished(
+    session_factory, config, run_id
+) -> None:
+    """The reported anomaly: the real run's four classification rows all shared
+    `16:54:29.526608` even though each call took ~20s."""
+    add_articles(session_factory, run_id, *({"slug": f"a{i}"} for i in range(6)))
+    ticks = iter(
+        [NOW + timedelta(seconds=21), NOW + timedelta(seconds=44), NOW + timedelta(seconds=66)]
+    )
+
+    run_stage(
+        session_factory,
+        config=config,
+        client=a_client(),
+        run_id=run_id,
+        clock=lambda: next(ticks),
+    )
+
+    with session_factory() as session:
+        stamps = sorted(row.created_at for row in session.scalars(select(LLMCallRow)).all())
+    assert len(set(stamps)) == 3
+    assert stamps[0] == (NOW + timedelta(seconds=21)).replace(tzinfo=None)
+    assert stamps[-1] == (NOW + timedelta(seconds=66)).replace(tzinfo=None)

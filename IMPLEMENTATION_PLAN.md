@@ -285,3 +285,20 @@ deploy/streaming gotchas). Still open:
 - Cloud Scheduler daily trigger (M7) and Agent Engine idle-cost verification in Billing after
   the first scheduled week.
 - Sweep spike engines + staging bucket after M0 teardown.
+
+### Product feedback from first real reports (2026-07-27) — future iterations
+
+Editorial direction from reviewing the first live reports; both change selection/synthesis
+semantics and should be designed deliberately, not patched in passing:
+
+- **Selection must prefer recent articles.** A test report surfaced an article nearly a month
+  old. Ingestion is bounded (`initial_backfill_days`, discovered-since-last-run), but selection
+  has no freshness cutoff — every `summarized` article stays in the pool indefinitely, and
+  `published_at` is only a tie-breaker. The report's purpose is keeping the reader current on
+  latest developments, so selection needs its own recency gate (e.g. an editorial
+  `max_article_age_days` eligibility filter, or strong recency weighting in ranking).
+- **More articles, denser format.** 4 articles per report is too few. Select a substantially
+  larger set and render bullet-point summaries — less verbose prose, more information density.
+  The reader follows the link when they want depth. Touches editorial config (article cap /
+  word budget / per-article allocation), the synthesis prompt (daily-synthesis prompt version
+  bump), and the report template.

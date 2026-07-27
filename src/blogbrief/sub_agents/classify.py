@@ -148,11 +148,17 @@ class ClassifyPreviewsAgent(IngestionStageAgent):
     async def _classify(
         self, run_id: str, article_ids: list[str] | None
     ) -> ClassificationOutcome:
-        """One transaction around the whole pass.
+        """One session for the pass, but *one transaction per batch*.
+
+        Not one transaction around the whole pass: since 2026-07-27
+        `classify_previews` commits after each batch, so 25 sequential batches
+        are no longer an all-or-nothing unit of work (spec 15.4).
+        `session_scope`'s own commit/rollback still bounds whatever the stage
+        had not yet committed when it stopped.
 
         The database session is held across `await` points, which is safe
-        because the fan-out is over coroutines on one event loop rather than
-        threads, and because nothing inside a model call touches the session.
+        because the loop is sequential and nothing inside a model call touches
+        the session.
         """
         client = self._resolve_client()
         with self.deps.session_scope() as session:

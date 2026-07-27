@@ -8,11 +8,14 @@ to support ingestion:
     start_run(...)            -> a `running` row
     record_scan_output(...)   -> bounded BlogWatcher stdout/stderr on it
     record_candidate_count(...)
+    record_selected_count(...)
+    record_report_path(...)
     finalize_run(...)         -> `succeeded` / `failed`
 
-The rest of spec 11.1 -- the exclusive process lock, environment checks, and
-the `blogbrief run` command that drives all of it -- is deliberately absent;
-that is M6. Nothing here acquires a lock or assumes it holds one.
+M6 added the last three, which the selection and render stages write, and the
+`blogbrief run` command that drives the whole lifecycle (spec 11.1). The
+exclusive process lock lives there rather than here: nothing in this module
+acquires a lock or assumes it holds one.
 """
 
 from __future__ import annotations
@@ -228,6 +231,22 @@ def record_candidate_count(session: Session, run: Run | str, count: int) -> Run:
     """Store the number of candidates persisted by this run (spec 9.2)."""
     row = run if isinstance(run, Run) else get_run(session, run)
     row.candidate_count = count
+    session.flush()
+    return row
+
+
+def record_selected_count(session: Session, run: Run | str, count: int) -> Run:
+    """Store how many articles this run selected for the report (spec 9.2)."""
+    row = run if isinstance(run, Run) else get_run(session, run)
+    row.selected_count = count
+    session.flush()
+    return row
+
+
+def record_report_path(session: Session, run: Run | str, path: str) -> Run:
+    """Store the path of the report this run wrote (spec 9.2, 11.15)."""
+    row = run if isinstance(run, Run) else get_run(session, run)
+    row.report_path = path
     session.flush()
     return row
 

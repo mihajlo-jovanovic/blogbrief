@@ -4,6 +4,8 @@ fetching, extraction, and the acquisition pass that sequences them.
 Modules:
 
 - `canonical_url`: the one shared canonicalization function (spec 10).
+- `titles`: the one shared article-title sanitizer, applied at ingestion and
+  again at render time.
 - `urlguard`: outbound URL validation, the SSRF guard (spec 11.9, 17).
 - `fetcher`: guarded, retrying, size-bounded HTTP (spec 11.9, 15.3).
 - `feeds`: feed fetch, parse, and canonical-URL index (spec 11.6).

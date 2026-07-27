@@ -16,6 +16,7 @@ from sqlalchemy.orm import Session
 
 from blogbrief import constants
 from blogbrief.config import Config
+from blogbrief.content.titles import sanitize_title
 from blogbrief.db.models import Article as ArticleRow
 from blogbrief.db.models import Run
 from blogbrief.db.repositories import upsert_sources
@@ -321,6 +322,81 @@ def test_a_lost_publication_date_does_not_erase_a_stored_one(
         assert session.scalars(select(ArticleRow)).one().published_at == datetime(
             2026, 7, 25, 12, 0
         )
+
+
+def test_a_polluted_title_is_sanitized_on_the_way_in(
+    session_factory: Callable[[], Session], tmp_path: Path
+) -> None:
+    """The ingestion-time half of the 2026-07-27 title fix (`content.titles`).
+
+    A *scraped* source yields the whole listing card as the title. Persistence
+    is the only writer of `articles.title`, so it is where the bound belongs;
+    the exact string below is what BlogWatcher stored for the Anthropic
+    Engineering card.
+    """
+    config = _config(tmp_path)
+    polluted = (
+        "FeaturedHow we contain Claude across productsAs agents grow more capable, "
+        "so does their potential blast radius. The engineering question is how to "
+        "cap it. Here’s what we’ve learned building containment for "
+        "claude.ai, Claude Code, and Cowork."
+    )
+
+    with session_factory() as session:
+        run = _prepare(session, config)
+        persist_candidates(session, [_candidate(1, title=polluted)], run=run, now=NOW)
+        session.commit()
+
+    with session_factory() as session:
+        stored = session.scalars(select(ArticleRow)).one().title
+    assert stored == sanitize_title(polluted)
+    assert len(stored) <= constants.MAX_ARTICLE_TITLE_CHARS
+    assert stored.endswith("cap it…")
+
+
+def test_a_clean_title_is_stored_verbatim(
+    session_factory: Callable[[], Session], tmp_path: Path
+) -> None:
+    """Sanitation must be invisible for titles that were already titles."""
+    config = _config(tmp_path)
+    title = "OpenAI’s accidental cyberattack against Hugging Face is science fiction"
+
+    with session_factory() as session:
+        run = _prepare(session, config)
+        persist_candidates(session, [_candidate(1, title=title)], run=run, now=NOW)
+        session.commit()
+
+    with session_factory() as session:
+        assert session.scalars(select(ArticleRow)).one().title == title
+
+
+def test_a_refresh_sanitizes_too_and_can_clean_an_existing_row(
+    session_factory: Callable[[], Session], tmp_path: Path
+) -> None:
+    """A row stored before sanitation existed is repaired the next time
+    BlogWatcher reports the same article: the sanitized title differs from the
+    stored one, so `_refresh` treats it as a change.
+    """
+    config = _config(tmp_path)
+    polluted = "Featured" + "Headline and then a whole teaser. " * 8
+
+    with session_factory() as session:
+        run = _prepare(session, config)
+        persist_candidates(session, [_candidate(1)], run=run, now=NOW)
+        row = session.scalars(select(ArticleRow)).one()
+        row.title = polluted  # as an M5-era ingestion would have left it
+        session.commit()
+
+    with session_factory() as session:
+        run2 = start_run(session, config_hash="h")
+        result = persist_candidates(session, [_candidate(1, title=polluted)], run=run2, now=NOW)
+        session.commit()
+
+    assert result.updated == 1
+    with session_factory() as session:
+        stored = session.scalars(select(ArticleRow)).one().title
+    assert stored == sanitize_title(polluted)
+    assert len(stored) <= constants.MAX_ARTICLE_TITLE_CHARS
 
 
 def test_persisting_nothing_is_a_no_op(

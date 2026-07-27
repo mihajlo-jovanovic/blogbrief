@@ -23,12 +23,11 @@ from dataclasses import dataclass
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from blogbrief import constants
 from blogbrief.config import Config
 from blogbrief.db.models import Article as ArticleRow
-from blogbrief.db.models import ArticleScore as ArticleScoreRow
 from blogbrief.db.models import ArticleSummary as ArticleSummaryRow
 from blogbrief.db.models import Source as SourceRow
+from blogbrief.db.repositories import best_full_content_scores
 from blogbrief.errors import LLMInvalidStructuredOutput
 from blogbrief.logging_config import get_logger
 from blogbrief.prompts import synthesize as synthesize_prompt
@@ -84,7 +83,7 @@ def load_selected_articles(
             )
         ).all()
     }
-    scores = _best_full_content_scores(session, wanted)
+    scores = best_full_content_scores(session, wanted)
 
     assembled: list[synthesize_prompt.SelectedArticleInput] = []
     for article_id in wanted:
@@ -188,29 +187,6 @@ def require_valid_brief(brief: DailyBrief, known_ids: Sequence[str]) -> DailyBri
 # ---------------------------------------------------------------------------
 # Pieces
 # ---------------------------------------------------------------------------
-
-
-def _best_full_content_scores(
-    session: Session, article_ids: Sequence[str]
-) -> dict[str, ArticleScoreRow]:
-    """The highest full-content score per article.
-
-    `uq_article_scores_identity` includes `prompt_version`, so an article
-    re-scored under a bumped prompt has more than one row (spec 13.4). The
-    newest is the one that matters; ties fall back to the highest score so the
-    choice is deterministic.
-    """
-    rows = session.scalars(
-        select(ArticleScoreRow).where(
-            ArticleScoreRow.article_id.in_(set(article_ids)),
-            ArticleScoreRow.stage == constants.SCORE_STAGE_FULL_CONTENT,
-        )
-    ).all()
-
-    best: dict[str, ArticleScoreRow] = {}
-    for row in sorted(rows, key=lambda r: (r.created_at, r.final_score)):
-        best[row.article_id] = row
-    return best
 
 
 def _load_details(summary: ArticleSummaryRow) -> list[str]:

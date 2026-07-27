@@ -7,8 +7,8 @@ scratch one `tests.conftest.application_engine` builds under `tmp_path`.
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from datetime import UTC, datetime, timedelta
+from collections.abc import Callable, Sequence
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -17,8 +17,16 @@ from sqlalchemy.orm import Session
 from blogbrief import constants
 from blogbrief.config import Config
 from blogbrief.db.models import Article as ArticleRow
-from blogbrief.db.repositories import upsert_sources
+from blogbrief.db.models import Report as ReportRow
+from blogbrief.db.models import ReportItem as ReportItemRow
+from blogbrief.db.repositories import (
+    upsert_article_score,
+    upsert_article_summary,
+    upsert_sources,
+)
 from blogbrief.ingestion.runs import effective_config_hash, start_run
+from blogbrief.schemas import ArticleScore, ArticleSummary
+from blogbrief.scoring.formula import ScoreDimensions, compute_final_score
 from tests.conftest import make_config
 
 NOW = datetime(2026, 7, 26, 9, 0, tzinfo=UTC)
@@ -108,6 +116,128 @@ def add_articles(
     return ids
 
 
+def summarize_article(
+    session_factory: Callable[[], Session],
+    article_id: str,
+    *,
+    config: Config,
+    relevance: float = 0.9,
+    technical_depth: float = 0.9,
+    commentary_value: float = 0.5,
+    practical_value: float = 0.9,
+    novelty: float = 0.9,
+    primary_topic: str = "retrieval",
+    estimated_report_words: int = 100,
+    status: str = constants.ARTICLE_STATE_SUMMARIZED,
+    summary: str | None = None,
+    key_takeaway: str | None = None,
+    why_it_matters: str | None = None,
+    technical_details: Sequence[str] | None = None,
+) -> float:
+    """Give an article the score + summary rows the selector reads.
+
+    The M6 selection tests need *controlled* dimension values -- caps and
+    thresholds are what they are about -- so they write the rows directly
+    instead of routing through `FakeLlm`, whose scores are deterministic but
+    arbitrary. Returns the `final_score` the formula produced, which is also
+    what the selector recomputes.
+    """
+    score = ArticleScore(
+        article_id=article_id,
+        topics=[primary_topic],
+        relevance=relevance,
+        technical_depth=technical_depth,
+        commentary_value=commentary_value,
+        practical_value=practical_value,
+        novelty=novelty,
+        reason="seeded by the test helper",
+    )
+    final_score = compute_final_score(
+        ScoreDimensions.from_score(score), config.editorial
+    )
+    with session_factory() as session:
+        upsert_article_score(
+            session,
+            score,
+            stage=constants.SCORE_STAGE_FULL_CONTENT,
+            final_score=final_score,
+            provider=config.llm.provider,
+            model="fake/blogbrief-test-model",
+            prompt_version="test-v1",
+            now=NAIVE_NOW,
+        )
+        upsert_article_summary(
+            session,
+            ArticleSummary(
+                article_id=article_id,
+                primary_topic=primary_topic,
+                key_takeaway=key_takeaway or f"Takeaway for {article_id}.",
+                summary=summary or f"A deterministic summary for {article_id}.",
+                why_it_matters=(
+                    why_it_matters or "It changes how a practitioner would proceed."
+                ),
+                technical_details=list(
+                    technical_details
+                    if technical_details is not None
+                    else [f"detail for {article_id}"]
+                ),
+                estimated_report_words=estimated_report_words,
+            ),
+            provider=config.llm.provider,
+            model="fake/blogbrief-test-model",
+            prompt_version="test-v1",
+            now=NAIVE_NOW,
+        )
+        row = session.get(ArticleRow, article_id)
+        assert row is not None
+        row.status = status
+        session.commit()
+    return final_score
+
+
+def record_report(
+    session_factory: Callable[[], Session],
+    run_id: str,
+    article_ids: Sequence[str],
+    *,
+    report_date: date,
+) -> str:
+    """Seed the `reports` + `report_items` rows a past report would have left.
+
+    Cross-run dedup keys off *membership*, not `articles.status`, so a test
+    about "already reported" has to write the membership rows too -- flipping
+    the status alone now describes an orphan, which is a different case. Does
+    not touch `articles.status`; `summarize_article(status=...)` does that.
+    """
+    with session_factory() as session:
+        report = ReportRow(
+            report_date=report_date,
+            run_id=run_id,
+            file_path=f"reports/{report_date.isoformat()}.md",
+            word_count=500,
+            source_count=1,
+            new_article_count=len(article_ids),
+            analyzed_article_count=len(article_ids),
+            selected_article_count=len(article_ids),
+            synthesis_json="{}",
+            created_at=NAIVE_NOW,
+        )
+        session.add(report)
+        session.flush()
+        for rank, article_id in enumerate(article_ids, start=1):
+            session.add(
+                ReportItemRow(
+                    report_id=report.id,
+                    article_id=article_id,
+                    rank=rank,
+                    section="Top reads",
+                    allocated_words=100,
+                )
+            )
+        session.commit()
+        return report.id
+
+
 def fetched_articles(count: int, **overrides: Any) -> list[dict[str, Any]]:
     """`count` article specs already in `fetched` state with a real-ish body."""
     return [
@@ -130,6 +260,7 @@ __all__ = [
     "add_articles",
     "fetched_articles",
     "make_llm_config",
-    "make_llm_config",
+    "record_report",
     "seed_run",
+    "summarize_article",
 ]

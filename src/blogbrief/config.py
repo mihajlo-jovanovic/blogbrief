@@ -121,6 +121,16 @@ class LLMConfig(BaseModel):
     temperature: float = 0
     classification_batch_size: int = 10
     maximum_article_characters: int = 50_000
+    request_timeout_seconds: int = constants.DEFAULT_LLM_REQUEST_TIMEOUT_SECONDS
+    """Wall-clock ceiling on one model call, retries counted separately.
+
+    Distinct from `processing.request_timeout_seconds`, which bounds an HTTP
+    fetch of an article: a `gemini-2.5-pro` summary call legitimately runs
+    15-25s, so the two cannot share a number. Without this, a network
+    interruption that kills an in-flight HTTPS connection without a reset
+    leaves the await hanging forever and spec 13.2's retry policy -- which only
+    sees calls that *return* -- never fires.
+    """
 
 
 class Paths(BaseModel):
@@ -321,6 +331,12 @@ def _validate_llm(llm: LLMConfig, errors: list[str]) -> None:
         errors.append(
             "llm.maximum_article_characters must be positive, got "
             f"{llm.maximum_article_characters}"
+        )
+
+    if llm.request_timeout_seconds <= 0:
+        errors.append(
+            "llm.request_timeout_seconds must be positive, got "
+            f"{llm.request_timeout_seconds}"
         )
 
 

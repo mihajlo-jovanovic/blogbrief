@@ -119,6 +119,15 @@ MINIMUM_FEED_CONTENT_WORDS = 250
 # item `failed` with `CONTENT_EXTRACTION_EMPTY`".
 MINIMUM_EXTRACTED_WORDS = 100
 
+# Ceiling on a stored or rendered `articles.title` (`content.titles`). The spec
+# gives `title` no length bound, so this is chosen against the data: the longest
+# genuine title BlogWatcher has produced across 738 rows is 121 characters (an
+# Amazon Science headline), and 160 leaves roughly 30% headroom above it while
+# still fitting on one line of a Markdown heading. It exists because a *scraped*
+# source yields the whole listing card, not a headline -- the 2026-07-27 report
+# rendered a 241-character badge+title+teaser run-on (see `content.titles`).
+MAX_ARTICLE_TITLE_CHARS = 160
+
 # Spec 11.9 requires "limited redirects" but spec 7.2 has no field for the
 # limit. Five hops covers http->https, apex->www, and a slug rename with room
 # to spare; anything longer is a loop or a tracker chain.
@@ -129,6 +138,15 @@ MAX_REDIRECTS = 5
 # resume" without bounding how often; without a ceiling a permanently broken
 # URL would be re-fetched on every daily run forever.
 MAX_FETCH_ATTEMPTS = 5
+
+# Default `llm.request_timeout_seconds`: the wall-clock ceiling on one model
+# call attempt. Spec 7.2 has no such field, and its absence is what let the
+# 2026-07-27 run hang: three summarization slots parked forever on connections
+# a network interruption had killed without a reset. 120s is chosen against
+# measurement, not intuition -- real `gemini-2.5-pro` summary calls ran 15-25s
+# (largest 25s at 12.7k input tokens), so this is roughly 5x the observed worst
+# case and will only fire on something genuinely stuck.
+DEFAULT_LLM_REQUEST_TIMEOUT_SECONDS = 120
 
 # Response media types the extractor understands (spec 11.9: reject "clearly
 # non-HTML content unless a future extractor supports it").
@@ -187,6 +205,32 @@ RETRYABLE_ERROR_CODES: frozenset[str] = frozenset(
     }
 )
 
+# ---------------------------------------------------------------------------
+# Selection and report rendering (spec 11.13, 11.15, 12)
+# ---------------------------------------------------------------------------
+
+# Bounds applied to the model's `estimated_report_words` before it is used as a
+# word-budget cost or stored as `report_items.allocated_words`. Spec 11.11's
+# schema *describes* the range ("between 40 and 200") but nothing enforces it,
+# and one article claiming 5,000 words would consume the whole report budget by
+# itself. Clamping keeps spec 11.13's budget arithmetic meaningful.
+MINIMUM_ARTICLE_REPORT_WORDS = 40
+MAXIMUM_ARTICLE_REPORT_WORDS = 200
+
+# Divisor for the share of `editorial.report_word_budget` reserved for the
+# synthesized connective prose (headline, key themes, section overviews) rather
+# than per-article text, with a floor so a tiny budget still leaves room for it.
+# The synthesis prompt tells the model the same number, from the same helper
+# (`scoring.selector.connective_word_reserve`), so the budget the selector
+# spends and the budget the model is asked to respect cannot drift apart.
+CONNECTIVE_WORDS_DIVISOR = 4
+MINIMUM_CONNECTIVE_WORDS = 80
+
+# Reading speed used for the report's "approximately N minutes" subtitle
+# (spec 12). Two hundred words per minute is the usual figure for prose on a
+# screen; the exact value only affects one rendered line.
+READING_WORDS_PER_MINUTE = 200
+
 # BlogWatcher integration (spec section 8)
 BLOGWATCHER_DB_ENV_VAR = "BLOGWATCHER_DB"
 
@@ -206,6 +250,13 @@ SYNC_STATUS_MISSING = "missing"
 SYNC_STATUS_CHANGED = "changed"
 SYNC_STATUS_DISABLED = "disabled"
 SYNC_STATUS_UNMANAGED = "unmanaged"
+
+# ADK session identity for a local `blogbrief run`. One session per pipeline
+# run (plan §2's Sessions/Memory decision), keyed by the run id, so `app_name`
+# and `user_id` are constants rather than anything meaningful: there is exactly
+# one application and one (non-interactive) caller.
+ADK_APP_NAME = "blogbrief"
+ADK_USER_ID = "blogbrief-cli"
 
 # CLI exit codes (spec section 14.5)
 EXIT_SUCCESS = 0

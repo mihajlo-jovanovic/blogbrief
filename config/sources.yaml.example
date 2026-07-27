@@ -89,6 +89,12 @@ llm:
   temperature: 0
   classification_batch_size: 10
   maximum_article_characters: 50000
+  # Wall-clock ceiling on a single model call, per attempt (retries are
+  # counted separately, via processing.retry_count). Not the same knob as
+  # processing.request_timeout_seconds, which bounds an article HTTP fetch:
+  # a gemini-2.5-pro summary call legitimately takes 15-25s. Without a
+  # ceiling here, a dropped connection hangs the stage forever.
+  # request_timeout_seconds: 120
 
 paths:
   blogwatcher_binary: blogwatcher

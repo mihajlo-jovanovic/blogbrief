@@ -1,0 +1,180 @@
+"""`root_agent`: the whole pipeline as one `SequentialAgent` (plan §3).
+
+This module is the Agent Engine entrypoint (plan §6: "`agent.py` is what
+deploys to Agent Engine") and the thing `blogbrief run` drives locally. Plan §3
+sketches the sequence; this is that sketch, with the stages that exist:
+
+    BlogWatcherScanAgent      scan + read blogwatcher.db  -> candidate_ids
+    CandidateDiscoveryAgent   spec 11.4/11.5 filter       -> to_classify_ids
+    ClassifyPreviewsAgent     spec 11.8 preview scoring   -> to_fetch_ids
+    FetchExtractAgent         spec 11.6-11.10             -> fetched_ids
+    SummarizeArticlesAgent    spec 11.11 per-article      -> summary_ids
+    RankSelectAgent           spec 11.12-11.13            -> selected_ids
+    synthesize (LlmAgent)     spec 11.14 one call         -> brief
+    RenderReportAgent         spec 11.15 Jinja2 + write   -> report_path
+
+### Seams deliberately left open
+
+- **`PullStateAgent` / `PushStateAgent` (plan §3, §4.2) are M7's.** They bracket
+  this sequence -- GCS -> local SQLite before the scan, local SQLite + report ->
+  GCS after the render -- and are no-ops locally. Insert them at the two ends of
+  `sub_agents` when they land; nothing between them changes, and the render
+  stage already finalizes the run so the upload has a closed-out database to
+  push.
+- **`SyncSourcesAgent` (plan §3) is not here either.** Spec 11.2's
+  reconciliation currently runs in `cli.py` before the pipeline starts, reusing
+  exactly what `blogbrief sync` does. A deployed run has no CLI in front of it,
+  so M7 needs this stage before `BlogWatcherScanAgent`; until then the deployed
+  path is "sync from the CLI, then run".
+
+### `SequentialAgent` is deprecated and kept on purpose
+
+`google-adk==2.5.0` decorates `SequentialAgent` with `@deprecated(...)` in
+favour of a new `Workflow` construct, and its own deprecation text says
+"Workflow cannot yet be used as an LlmAgent sub-agent". This sequence has an
+`LlmAgent` sub-agent (synthesis), so migrating now is not possible. Plan §3's
+"Verified ADK facts" already made that call; `_sequential_agent` below suppresses
+the `DeprecationWarning` at the one construction site rather than letting every
+run and every test emit it, so the suppression is a decision recorded in code
+instead of noise nobody reads.
+"""
+
+from __future__ import annotations
+
+import warnings
+from collections.abc import Sequence
+from datetime import date
+from typing import Any
+
+from google.adk.agents import BaseAgent, SequentialAgent
+from google.adk.models.base_llm import BaseLlm
+
+from blogbrief.config import Config, load_config, resolve_config_path
+from blogbrief.content import acquisition
+from blogbrief.content.fetcher import ArticleFetcher
+from blogbrief.ingestion.dependencies import IngestionDependencies, build_ingestion_dependencies
+from blogbrief.sub_agents import state_keys
+from blogbrief.sub_agents.blogwatcher_scan import BlogWatcherScanAgent
+from blogbrief.sub_agents.candidate_discovery import CandidateDiscoveryAgent
+from blogbrief.sub_agents.classify import ClassifyPreviewsAgent
+from blogbrief.sub_agents.fetch_extract import FetchExtractAgent
+from blogbrief.sub_agents.rank_select import RankSelectAgent
+from blogbrief.sub_agents.render_report import RenderReportAgent
+from blogbrief.sub_agents.summarize import SummarizeArticlesAgent
+from blogbrief.sub_agents.synthesize import build_synthesize_agent
+
+DEFAULT_AGENT_NAME = "blogbrief"
+
+
+def _sequential_agent(*, name: str, sub_agents: Sequence[BaseAgent]) -> SequentialAgent:
+    """Construct the deprecated-but-required `SequentialAgent` (see module docs)."""
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore",
+            message=".*SequentialAgent is deprecated.*",
+            category=DeprecationWarning,
+        )
+        return SequentialAgent(name=name, sub_agents=list(sub_agents))
+
+
+def build_root_agent(
+    *,
+    deps: IngestionDependencies,
+    name: str = DEFAULT_AGENT_NAME,
+    model: str | BaseLlm | None = None,
+    classification_model: str | BaseLlm | None = None,
+    summarization_model: str | BaseLlm | None = None,
+    synthesis_model: str | BaseLlm | None = None,
+    fetcher: ArticleFetcher | None = None,
+    force: bool = False,
+    since: date | None = None,
+    report_date: date | None = None,
+) -> SequentialAgent:
+    """Assemble plan §3's pipeline.
+
+    Args:
+        deps: The dependency bundle -- effective configuration, the ingestion
+            adapter (spec 3.3), and the application-database session factory.
+        model: One model for all three LLM stages, overriding the configured
+            per-stage models. This is the seam the offline tests and the first
+            vertical slice (plan §7) use: pass a `blogbrief.llm.FakeLlm` and the
+            whole pipeline runs with no provider account.
+        classification_model: Per-stage override, taking precedence over `model`.
+        summarization_model: Per-stage override.
+        synthesis_model: Per-stage override.
+        fetcher: The HTTP seam. When omitted, the content stage builds one from
+            configuration per invocation and closes it again.
+        force: Default for spec 14.3's `--force`. Session state
+            (`state["force"]`) overrides it per invocation, so one assembled
+            agent serves differently-flagged runs.
+        since: Default for spec 14.3's `--since`, overridable the same way.
+        report_date: Overrides "today in UTC" for the report's date and
+            filename, and for the selection stage's notion of which reports
+            count as earlier than this one. Both stages receive it, because
+            they have to agree.
+
+    Raises:
+        LLMConfigurationError: no synthesis model is configured or supplied.
+            The synthesis stage is a real `LlmAgent`, whose `model` is a
+            constructor field rather than something resolved per call, so this
+            one cannot be deferred to the first call the way the other two are.
+    """
+    return _sequential_agent(
+        name=name,
+        sub_agents=[
+            # -- M7 seam: PullStateAgent (GCS -> local SQLite) goes here.
+            BlogWatcherScanAgent(deps=deps),
+            CandidateDiscoveryAgent(deps=deps, force=force, since=since),
+            ClassifyPreviewsAgent(deps=deps, model=classification_model or model),
+            # With the classify stage ahead of it, the content stage reads the
+            # articles spec 11.8 admitted and leaves `discovered` ones alone.
+            FetchExtractAgent(
+                deps=deps,
+                fetcher=fetcher,
+                input_key=state_keys.TO_FETCH_IDS,
+                eligible_states=acquisition.CLASSIFIED_ELIGIBLE_STATES,
+            ),
+            SummarizeArticlesAgent(deps=deps, model=summarization_model or model),
+            # Both stages get the *same* `report_date`: selection asks which
+            # articles an earlier report already claimed, and rendering decides
+            # which report is replaced. Disagreeing dates would make a same-day
+            # rerun demote its own report (see `scoring.selection`).
+            RankSelectAgent(deps=deps, force=force, report_date=report_date),
+            build_synthesize_agent(deps=deps, model=synthesis_model or model),
+            RenderReportAgent(deps=deps, report_date=report_date),
+            # -- M7 seam: PushStateAgent (local SQLite + report -> GCS) goes here.
+        ],
+    )
+
+
+def build_root_agent_from_config(config: Config, **kwargs: Any) -> SequentialAgent:
+    """`build_root_agent` with production dependencies built from `config`.
+
+    The engine it creates is owned by the process, not by the agent: a local
+    run disposes of it when the command ends, and a deployed one lives as long
+    as the container does.
+    """
+    return build_root_agent(deps=build_ingestion_dependencies(config), **kwargs)
+
+
+def __getattr__(name: str) -> Any:
+    """Build `root_agent` on first access (PEP 562).
+
+    Agent Engine and `adk deploy agent_engine` locate the entrypoint by reading
+    `module.root_agent`, so the attribute has to exist -- but building it
+    eagerly at import time would make *importing this module* require a valid
+    `config/sources.yaml` with three model names in it. Deferring the work to
+    attribute access keeps `import blogbrief.agent` free of side effects while
+    `from blogbrief.agent import root_agent` still returns a fully assembled
+    pipeline.
+    """
+    if name == "root_agent":
+        return build_root_agent_from_config(load_config(resolve_config_path(None)))
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+__all__ = [
+    "DEFAULT_AGENT_NAME",
+    "build_root_agent",
+    "build_root_agent_from_config",
+]

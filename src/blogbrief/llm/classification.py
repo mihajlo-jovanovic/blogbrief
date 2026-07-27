@@ -18,16 +18,27 @@ What one pass does:
 4. **Persist** an `article_scores` row per score (stage `preview`) with the
    `final_score` spec 11.12's formula computes, and transition each article to
    `prefiltered` or `irrelevant` by spec 11.8's two-part fetch rule.
-5. **Record** one `llm_calls` row per batch, succeeded or failed (spec 9.2).
+5. **Record** one `llm_calls` row per batch, succeeded or failed (spec 9.2),
+   and **commit** -- one transaction per batch.
 
 Failure is item-level by default (spec 15.2): a batch that fails leaves its
 articles in `discovered`, so the next run retries them, and the run continues.
 The caller decides whether "every batch failed" is fatal.
+
+### Why a commit per batch (2026-07-27)
+
+Same reasoning as `summarization.py`, one step milder: this loop is sequential,
+so there is no concurrency question at all -- the only issue was durability.
+A real run classifies ~25 batches back to back; losing batch 1-19 because
+batch 20 was interrupted is exactly the failure the 2026-07-27 incident showed
+in the summarization stage, and there is no reason to leave it standing here.
+An already-classified article is no longer `discovered`, so the next run's
+`_select_rows` skips it and no work is repeated.
 """
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
@@ -101,19 +112,27 @@ async def classify_previews(
     article_ids: Sequence[str] | None = None,
     eligible_states: Sequence[str] = ELIGIBLE_STATES,
     now: datetime | None = None,
+    clock: Callable[[], datetime] | None = None,
 ) -> ClassificationOutcome:
     """Run one preliminary-classification pass (spec 11.8).
 
     Args:
-        session: An open session; the caller owns the transaction.
+        session: An open session. This function **commits it**, once per batch;
+            the caller still owns opening, closing, and rolling it back.
         config: Effective configuration (interests, weights, batch size).
         client: The model seam, already built with this run's policy.
         run_id: Written to every `llm_calls` row (spec 9.2).
         article_ids: This run's new candidates. Advisory: the eligible-state
             filter already covers them plus spec 15.4's carry-overs.
         eligible_states: Which `articles.status` values may be classified.
+        now: The stage anchor, used for rows not tied to one model call.
+        clock: Read once per batch, when that batch is persisted. Defaults to
+            real UTC time. Before 2026-07-27 every `llm_calls` row in a pass
+            was stamped with the stage anchor, so four calls that each took
+            ~20s shared a byte-identical `created_at` -- see LEARNINGS.
     """
     timestamp = _naive(now)
+    tick = clock or _utc_now
     rows = _select_rows(session, article_ids=article_ids, eligible_states=eligible_states)
     if not rows:
         _logger.info("classification stage: no articles awaiting classification")
@@ -125,6 +144,8 @@ async def classify_previews(
     for row in feed_complete:
         # Spec 11.8: complete feed content skips straight to full-content work.
         _transition(row, constants.ARTICLE_STATE_PREFILTERED, timestamp)
+    if feed_complete:
+        session.commit()
 
     previews = _build_previews(session, to_score, config=config)
     batch_size = max(1, config.llm.classification_batch_size)
@@ -161,8 +182,9 @@ async def classify_previews(
             prompt_version=prompt.version,
             article_count=len(batch),
         )
+        stamp = _naive(tick())
         records.append(outcome.record)
-        _persist_record(session, outcome.record, run_id=run_id, now=timestamp)
+        _persist_record(session, outcome.record, run_id=run_id, now=stamp)
 
         if not outcome.ok:
             failed_batches += 1
@@ -175,10 +197,12 @@ async def classify_previews(
                 code,
                 constants.ARTICLE_STATE_DISCOVERED,
             )
+            session.commit()
             continue
 
         parsed = outcome.parsed
         if not isinstance(parsed, ClassificationBatch):  # pragma: no cover - schema guarantee
+            session.commit()
             continue
         wanted = {preview.article_id for preview in batch}
         for score in parsed.scores:
@@ -199,7 +223,7 @@ async def classify_previews(
                 config=config,
                 client=client,
                 prompt_version=prompt.version,
-                timestamp=timestamp,
+                timestamp=stamp,
             )
             scored_ids.append(scored_row.id)
             (to_fetch_ids if fetch else irrelevant_ids).append(scored_row.id)
@@ -212,7 +236,9 @@ async def classify_previews(
                 constants.ARTICLE_STATE_DISCOVERED,
             )
 
-    session.flush()
+        # Durable before the next batch starts: 25 sequential batches must not
+        # be an all-or-nothing unit of work (spec 15.4).
+        session.commit()
 
     scored = set(scored_ids)
     unscored = tuple(row.id for row in to_score if row.id not in scored)
@@ -358,6 +384,10 @@ def _persist_record(
 def _transition(row: ArticleRow, status: str, timestamp: datetime) -> None:
     row.status = status
     row.updated_at = timestamp
+
+
+def _utc_now() -> datetime:
+    return datetime.now(UTC)
 
 
 def _naive(now: datetime | None) -> datetime:

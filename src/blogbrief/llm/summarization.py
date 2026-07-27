@@ -4,25 +4,47 @@ One LLM call per article (spec 13.5, spec 18: "Do not load all raw article
 bodies into a single LLM request"), fanned out with bounded concurrency
 (`processing.summarization_concurrency`, plan §3 rule 1).
 
-The shape of one pass mirrors M4's `content.acquisition`, for the same reason:
+The shape of one pass:
 
 1. **Select** the articles with a body and no summary yet (`fetched`), and
    snapshot everything the prompt needs off the ORM rows.
-2. **Call** the model concurrently, bounded by a semaphore. Nothing in that
-   phase touches the `Session`.
-3. **Persist** serially on the calling coroutine: `article_summaries`,
+2. **Call** the model concurrently, bounded by a semaphore, and **persist and
+   commit each article the moment its call returns**: `article_summaries`,
    `article_scores` (stage `full_content`), the `summarized` transition, and
-   one `llm_calls` row per call.
+   one `llm_calls` row.
+3. **Report** ordered counts, read back off the in-memory outcomes.
 
 Item-level failure stays item-level (spec 15.2): one article whose summary the
 model refused leaves that article `fetched` and touches nothing else, so the
 next run retries it while today's report is produced from the rest.
+
+### Why a commit per article, and why that is safe (2026-07-27)
+
+Until the incident of 2026-07-27 this stage did every write after the whole
+fan-out had finished, so the single commit at stage end was all-or-nothing:
+when the run was killed 8 minutes into summarizing 62 articles, roughly 20
+finished summaries and their `llm_calls` telemetry went with it. Spec 15.4's
+resumption promise is only worth something if completed work is *on disk*, so
+each article now commits as it lands.
+
+The concurrency is bounded coroutines on one event loop sharing one `Session`,
+and `Session` is not reentrant. What makes this safe is not luck: the persist
+step (`_persist_one`) contains **no `await`**. Between `client.call` returning
+and that article's `commit()` finishing, asyncio cannot schedule another task,
+so the shared session is only ever touched by one logical writer at a time --
+the "single writer draining a results queue" design, with the queue elided
+because the drain is synchronous. Anyone adding an `await` inside `_persist_one`
+breaks that invariant and must reintroduce a real queue.
+
+Both session factories are built with `expire_on_commit=False`
+(`ingestion.dependencies`, `tests.conftest`), so committing mid-pass does not
+expire the other pending articles' ORM rows and provoke lazy reloads.
 """
 
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
@@ -89,6 +111,8 @@ class _Pending:
     row: ArticleRow
     article: summarize_prompt.ArticleInput
     outcome: CallOutcome | None = None
+    persisted: bool = False
+    """Set once this article's summary and score are committed."""
 
 
 async def summarize_articles(
@@ -100,11 +124,14 @@ async def summarize_articles(
     article_ids: Sequence[str] | None = None,
     eligible_states: Sequence[str] = ELIGIBLE_STATES,
     now: datetime | None = None,
+    clock: Callable[[], datetime] | None = None,
 ) -> SummarizationOutcome:
     """Run one full-content scoring and summarization pass (spec 11.11).
 
     Args:
-        session: An open session; the caller owns the transaction.
+        session: An open session. This function **commits it**, once per
+            article as that article's call returns (see the module docstring);
+            the caller still owns opening, closing, and rolling it back.
         config: Effective configuration.
         client: The model seam, already built with this run's policy.
         run_id: Written to every `llm_calls` row (spec 9.2).
@@ -112,8 +139,15 @@ async def summarize_articles(
             filter unions in anything a previous run left `fetched`, which is
             spec 15.4's resumption.
         eligible_states: Which `articles.status` values may be summarized.
+        now: The stage anchor, used for rows that are not tied to one model
+            call. Per-article rows are stamped from `clock` instead.
+        clock: Read once per article, at the moment that article is persisted.
+            Defaults to real UTC time. A stage-wide `now` was used for these
+            rows until 2026-07-27, which made every `llm_calls` row in a pass
+            share one microsecond-identical `created_at` -- see LEARNINGS.
     """
     timestamp = _naive(now)
+    tick = clock or _utc_now
     rows = _select_rows(session, article_ids=article_ids, eligible_states=eligible_states)
     if not rows:
         _logger.info("summarization stage: no articles with content awaiting a summary")
@@ -133,6 +167,10 @@ async def summarize_articles(
         row.last_error_code = constants.ERROR_CONTENT_EXTRACTION_EMPTY
         row.last_error_message = "article reached the summarization stage with no stored content"
         row.updated_at = timestamp
+    if skipped:
+        # Durable before the fan-out: these rows will never be reconsidered,
+        # and losing that to a kill would mean re-deciding it every run.
+        session.commit()
 
     concurrency = max(1, config.processing.summarization_concurrency)
     _logger.info(
@@ -141,8 +179,19 @@ async def summarize_articles(
         concurrency,
         client.model_name,
     )
-    await _call_all(pending, config=config, client=client, concurrency=concurrency)
+    await _call_all(
+        pending,
+        session=session,
+        config=config,
+        client=client,
+        run_id=run_id,
+        concurrency=concurrency,
+        tick=tick,
+    )
 
+    # Reporting only -- every write is already committed. Iterating `pending`
+    # rather than completion order keeps the reported ids deterministic even
+    # though the calls finished in whatever order the provider allowed.
     summary_ids: list[str] = []
     failed_ids: list[str] = []
     records: list[CallRecord] = []
@@ -153,35 +202,21 @@ async def summarize_articles(
         if outcome is None:  # pragma: no cover - `_call_all` fills every slot
             continue
         records.append(outcome.record)
-        _persist_record(session, outcome.record, run_id=run_id, now=timestamp)
-
-        if not outcome.ok:
-            code = outcome.record.error_code or "LLM_ERROR"
-            errors[code] = errors.get(code, 0) + 1
-            failed_ids.append(item.row.id)
-            _logger.warning(
-                "article %s could not be summarized [%s]; it stays %s and will be "
-                "retried on the next run",
-                item.row.id,
-                code,
-                item.row.status,
-            )
+        if item.persisted:
+            summary_ids.append(item.row.id)
             continue
-
-        parsed = outcome.parsed
-        if not isinstance(parsed, ScoredArticleSummary):  # pragma: no cover - schema guarantee
+        if outcome.ok:  # pragma: no cover - schema guarantee
             continue
-        _persist(
-            session,
-            item,
-            parsed,
-            config=config,
-            client=client,
-            timestamp=timestamp,
+        code = outcome.record.error_code or "LLM_ERROR"
+        errors[code] = errors.get(code, 0) + 1
+        failed_ids.append(item.row.id)
+        _logger.warning(
+            "article %s could not be summarized [%s]; it stays %s and will be "
+            "retried on the next run",
+            item.row.id,
+            code,
+            item.row.status,
         )
-        summary_ids.append(item.row.id)
-
-    session.flush()
 
     result = SummarizationOutcome(
         considered=len(pending),
@@ -269,11 +304,14 @@ def _prepare(
 async def _call_all(
     pending: Sequence[_Pending],
     *,
+    session: Session,
     config: Config,
     client: StructuredLlmClient,
+    run_id: str,
     concurrency: int,
+    tick: Callable[[], datetime],
 ) -> None:
-    """Spec 11.11, fanned out under a semaphore. No database work in here."""
+    """Spec 11.11, fanned out under a semaphore, committing as results land."""
     if not pending:
         return
 
@@ -290,8 +328,47 @@ async def _call_all(
                 prompt_version=prompt.version,
                 article_count=1,
             )
+        # The semaphore is released first so the next call starts while this
+        # one is being written. Everything below is synchronous by design --
+        # see the module docstring on why that is what makes the shared
+        # `Session` safe under this fan-out.
+        _persist_one(session, item, config=config, client=client, run_id=run_id, tick=tick)
 
-    await asyncio.gather(*(one(item) for item in pending))
+    # `return_exceptions=True` so a database failure in one writer does not
+    # propagate while sibling tasks are still mid-write against a session the
+    # caller is about to roll back. Every task settles, then the first failure
+    # is re-raised unchanged.
+    results = await asyncio.gather(
+        *(one(item) for item in pending), return_exceptions=True
+    )
+    for result in results:
+        if isinstance(result, BaseException):
+            raise result
+
+
+def _persist_one(
+    session: Session,
+    item: _Pending,
+    *,
+    config: Config,
+    client: StructuredLlmClient,
+    run_id: str,
+    tick: Callable[[], datetime],
+) -> None:
+    """Write and commit one article's result. Must contain no `await`."""
+    outcome = item.outcome
+    if outcome is None:  # pragma: no cover - defensive
+        return
+
+    stamp = _naive(tick())
+    _persist_record(session, outcome.record, run_id=run_id, now=stamp)
+
+    parsed = outcome.parsed
+    if outcome.ok and isinstance(parsed, ScoredArticleSummary):
+        _persist(session, item, parsed, config=config, client=client, timestamp=stamp)
+        item.persisted = True
+
+    session.commit()
 
 
 def _persist(
@@ -363,6 +440,10 @@ def _persist_record(
         error_code=record.error_code,
         now=now,
     )
+
+
+def _utc_now() -> datetime:
+    return datetime.now(UTC)
 
 
 def _naive(now: datetime | None) -> datetime:

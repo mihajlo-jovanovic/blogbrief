@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Callable
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
@@ -415,3 +416,242 @@ def test_a_carry_over_fetched_article_resumes(session_factory, config, run_id) -
         session_factory, config=config, client=a_client(), run_id=run_id, article_ids=[]
     )
     assert outcome.summary_ids == (ids[0],)
+
+
+# ---------------------------------------------------------------------------
+# Durable progress (incident 2026-07-27)
+#
+# The stage used to write everything at stage end, so the single commit was
+# all-or-nothing: the real run was killed 8 minutes into 62 articles and lost
+# ~20 finished summaries plus their telemetry. These tests pin the per-article
+# commit and the resumption that only becomes true once it exists.
+# ---------------------------------------------------------------------------
+
+
+class ProcessKilled(BaseException):
+    """Stands in for the SIGINT that ended the 2026-07-27 run.
+
+    A `BaseException` on purpose. Anything deriving from `Exception` is caught
+    by the client and turned into an ordinary failed `CallOutcome`, which is
+    emphatically *not* what an interrupted process looks like.
+    """
+
+
+def crash_after(count: int) -> Callable[[LlmRequest], Any]:
+    """A responder that answers `count` calls, then dies on every one after."""
+    answered = 0
+
+    def responder(request: LlmRequest) -> Any:
+        nonlocal answered
+        if answered >= count:
+            return ProcessKilled("killed mid-stage")
+        answered += 1
+        return deterministic_responder(request)
+
+    return responder
+
+
+def run_stage_until_killed(
+    session_factory: Callable[[], Session],
+    *,
+    config: Config,
+    client: StructuredLlmClient,
+    run_id: str,
+    **kwargs: Any,
+) -> None:
+    """Drive the stage through a session scoped exactly like the real one.
+
+    `IngestionDependencies.session_scope` rolls back and closes on any
+    exception, so anything the stage did not commit itself is gone -- which is
+    the whole point of the assertions below.
+    """
+
+    async def go() -> None:
+        session = session_factory()
+        try:
+            await summarize_articles(
+                session, config=config, client=client, run_id=run_id, now=NOW, **kwargs
+            )
+            session.commit()
+        except BaseException:
+            session.rollback()
+            raise
+        finally:
+            session.close()
+
+    asyncio.run(go())
+
+
+@pytest.fixture
+def serial_config(tmp_path: Path) -> Config:
+    """Concurrency 1, so "the first two articles" is a deterministic claim."""
+    return make_llm_config(tmp_path, processing={"summarization_concurrency": 1})
+
+
+def test_summaries_completed_before_a_kill_survive_the_rollback(
+    session_factory, serial_config, run_id
+) -> None:
+    ids = add_articles(session_factory, run_id, *fetched_articles(4))
+
+    with pytest.raises(ProcessKilled):
+        run_stage_until_killed(
+            session_factory,
+            config=serial_config,
+            client=a_client(FakeLlm(responder=crash_after(2))),
+            run_id=run_id,
+        )
+
+    with session_factory() as session:
+        summaries = list(session.scalars(select(ArticleSummaryRow)).all())
+        scores = list(session.scalars(select(ArticleScoreRow)).all())
+    assert {row.article_id for row in summaries} == set(ids[:2])
+    assert {row.article_id for row in scores} == set(ids[:2])
+
+    assert [article(session_factory, i).status for i in ids] == [
+        constants.ARTICLE_STATE_SUMMARIZED,
+        constants.ARTICLE_STATE_SUMMARIZED,
+        constants.ARTICLE_STATE_FETCHED,
+        constants.ARTICLE_STATE_FETCHED,
+    ]
+
+
+def test_the_telemetry_of_completed_calls_survives_a_kill(
+    session_factory, serial_config, run_id
+) -> None:
+    """The run also lost its `llm_calls` rows, which is what made the incident
+    hard to reconstruct afterwards."""
+    add_articles(session_factory, run_id, *fetched_articles(4))
+
+    with pytest.raises(ProcessKilled):
+        run_stage_until_killed(
+            session_factory,
+            config=serial_config,
+            client=a_client(FakeLlm(responder=crash_after(3))),
+            run_id=run_id,
+        )
+
+    with session_factory() as session:
+        calls = list(session.scalars(select(LLMCallRow)).all())
+    assert len(calls) == 3
+    assert {row.status for row in calls} == {constants.LLM_CALL_STATUS_SUCCEEDED}
+
+
+def test_a_re_run_after_a_kill_summarizes_only_what_is_left(
+    session_factory, serial_config, run_id
+) -> None:
+    """Spec 15.4's resumption: the state filter must make the second run do the
+    remaining work and nothing else."""
+    ids = add_articles(session_factory, run_id, *fetched_articles(4))
+    with pytest.raises(ProcessKilled):
+        run_stage_until_killed(
+            session_factory,
+            config=serial_config,
+            client=a_client(FakeLlm(responder=crash_after(2))),
+            run_id=run_id,
+        )
+
+    resumed = FakeLlm()
+    outcome = run_stage(
+        session_factory, config=serial_config, client=a_client(resumed), run_id=run_id
+    )
+
+    assert outcome.considered == 2
+    assert resumed.call_count == 2, "the two committed articles must not be re-sent"
+    assert set(outcome.summary_ids) == set(ids[2:])
+    assert set(article_ids_in("\n".join(resumed.payloads))) == set(ids[2:])
+
+
+def test_a_kill_then_a_re_run_leaves_no_duplicate_rows(
+    session_factory, serial_config, run_id
+) -> None:
+    """The re-run contract `RankSelectAgent` depends on: exactly one summary and
+    one full-content score per article, however many times the stage crashed."""
+    ids = add_articles(session_factory, run_id, *fetched_articles(4))
+    with pytest.raises(ProcessKilled):
+        run_stage_until_killed(
+            session_factory,
+            config=serial_config,
+            client=a_client(FakeLlm(responder=crash_after(2))),
+            run_id=run_id,
+        )
+    run_stage(session_factory, config=serial_config, client=a_client(), run_id=run_id)
+
+    with session_factory() as session:
+        summaries = [row.article_id for row in session.scalars(select(ArticleSummaryRow)).all()]
+        scores = [
+            row.article_id
+            for row in session.scalars(
+                select(ArticleScoreRow).where(
+                    ArticleScoreRow.stage == constants.SCORE_STAGE_FULL_CONTENT
+                )
+            ).all()
+        ]
+    assert sorted(summaries) == sorted(ids)
+    assert sorted(scores) == sorted(ids)
+    assert len(summaries) == len(set(summaries))
+    assert len(scores) == len(set(scores))
+
+
+def test_every_article_is_committed_before_the_next_call_starts(
+    session_factory, serial_config, run_id
+) -> None:
+    """Committed *as it completes*, not batched at stage end: a separate
+    connection can see article N's summary while article N+1 is still in
+    flight."""
+    add_articles(session_factory, run_id, *fetched_articles(3))
+    visible: list[int] = []
+
+    def responder(request: LlmRequest) -> Any:
+        with session_factory() as observer:
+            visible.append(len(list(observer.scalars(select(ArticleSummaryRow)).all())))
+        return deterministic_responder(request)
+
+    run_stage(
+        session_factory,
+        config=serial_config,
+        client=a_client(FakeLlm(responder=responder)),
+        run_id=run_id,
+    )
+    assert visible == [0, 1, 2]
+
+
+def test_each_llm_call_row_is_stamped_when_that_call_finished(
+    session_factory, serial_config, run_id
+) -> None:
+    """The 2026-07-27 run's four classification rows shared a byte-identical
+    `created_at` because every row took the stage-start anchor. Each row is now
+    stamped from the clock at the moment it is persisted."""
+    add_articles(session_factory, run_id, *fetched_articles(3))
+    ticks = iter(
+        [NOW + timedelta(seconds=20), NOW + timedelta(seconds=41), NOW + timedelta(seconds=63)]
+    )
+
+    run_stage(
+        session_factory,
+        config=serial_config,
+        client=a_client(),
+        run_id=run_id,
+        clock=lambda: next(ticks),
+    )
+
+    with session_factory() as session:
+        stamps = sorted(row.created_at for row in session.scalars(select(LLMCallRow)).all())
+    assert stamps == [
+        (NOW + timedelta(seconds=20)).replace(tzinfo=None),
+        (NOW + timedelta(seconds=41)).replace(tzinfo=None),
+        (NOW + timedelta(seconds=63)).replace(tzinfo=None),
+    ]
+    assert len(set(stamps)) == 3
+
+
+def test_the_clock_defaults_to_real_time_so_rows_are_not_all_identical(
+    session_factory, serial_config, run_id
+) -> None:
+    """No `clock` injected: the rows must still not share one timestamp by
+    construction, which is what `now=` alone used to guarantee."""
+    add_articles(session_factory, run_id, *fetched_articles(2))
+    run_stage(session_factory, config=serial_config, client=a_client(), run_id=run_id)
+
+    with session_factory() as session:
+        rows = list(session.scalars(select(LLMCallRow)).all())
+    assert all(row.created_at != NOW.replace(tzinfo=None) for row in rows)

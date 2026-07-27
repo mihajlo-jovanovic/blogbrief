@@ -42,6 +42,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from blogbrief import constants
+from blogbrief.content.titles import sanitize_title
 from blogbrief.db.models import Article as ArticleRow
 from blogbrief.db.models import Run
 from blogbrief.ingestion.discovery import Candidate
@@ -97,7 +98,10 @@ def persist_candidates(
             row = ArticleRow(
                 source_id=candidate.source_id,
                 blogwatcher_article_id=candidate.blogwatcher_article_id,
-                title=candidate.title,
+                # This and `_refresh` are the only writes to `title`: it is
+                # sanitized on the way in so nothing downstream has to trust it
+                # (see `content.titles`).
+                title=sanitize_title(candidate.title),
                 # The only write to `original_url` anywhere: it is immutable
                 # provenance from here on (see the module docstring).
                 original_url=candidate.original_url,
@@ -148,7 +152,7 @@ def _refresh(row: ArticleRow, candidate: Candidate) -> bool:
     module docstring.
     """
     incoming = {
-        "title": candidate.title,
+        "title": sanitize_title(candidate.title),
         "published_at": _optional_naive(candidate.published_at),
         "blogwatcher_article_id": candidate.blogwatcher_article_id,
         "source_id": candidate.source_id,

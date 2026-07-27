@@ -2,6 +2,320 @@
 
 One entry per milestone (IMPLEMENTATION_PLAN §2 "Learning capture"). Newest first.
 
+## M6 — Selection, report, and assembly (2026-07-27, COMPLETE)
+
+Built spec 11.13's deterministic selector, the `RankSelectAgent` and `RenderReportAgent` stages,
+`agent.py`'s assembled `root_agent`, and the real `blogbrief run`. Suite went **645 → 752 tests**
+(645 was the count on `main` after M5 and its real-Gemini follow-up), all offline: re-ran the whole
+thing with `socket.getaddrinfo`, `socket.create_connection`, and `socket.socket.connect`
+monkeypatched to raise — **752/752 still pass**. No new dependencies; `jinja2` and `filelock` had
+been in `pyproject.toml` since M1 and were finally used.
+
+**Plan §7's first vertical slice is met.** `uv run blogbrief run` drives the whole
+`SequentialAgent` locally and writes `reports/YYYY-MM-DD.md`, and
+`tests/integration/test_root_agent_smoke.py` runs the same pipeline twice against local fixtures
+with `FakeLlm`: the second run discovers, fetches, and summarizes nothing, makes no classification
+or summary call, and leaves **zero duplicate rows** — one report for the date, each article in it
+once.
+
+### The layering that paid off, and the one place it did not
+
+Three modules where a lesser split would have been one: `scoring/selector.py` (pure — plain
+`Candidate` records in, `Selection` out), `scoring/selection.py` (the SQLite pass that builds those
+records), `sub_agents/rank_select.py` (bookkeeping). Spec 11.13's closing line — "The selector MUST
+be fully unit tested without LLM calls" — is why, and it bought 33 unit tests that need no database,
+no clock, and no `Runner`, including shuffle-the-input determinism checks that would be painful to
+write any other way.
+
+The one place the house pattern did *not* fit: rendering needed a **new `report/` package**, which
+plan §6's layout sketch does not list (it names rendering only inside plan §3's `RenderReportAgent`
+row). A Jinja2 template has to live somewhere that ships with the wheel; `report/templates/
+daily_brief.md.jinja` does, verified by building the wheel and listing its contents.
+
+### ADK 2.5.0 notes
+
+1. **`SequentialAgent`'s `DeprecationWarning` is suppressed at exactly one construction site.**
+   `agent._sequential_agent` wraps the call in `warnings.catch_warnings()` with a message-scoped
+   filter. Plan §3 already decided to keep `SequentialAgent` (its own deprecation text says
+   `Workflow` "cannot yet be used as an LlmAgent sub-agent", and this sequence has one), so the
+   suppression records a decision rather than hiding a problem. Observable effect: the M6 smoke
+   tests emit no such warning while M5's tests, which construct `SequentialAgent` directly, still
+   do — which is the right asymmetry, because those are *tests* asserting ADK behaviour.
+2. **`Runner.__init__` is keyword-only with a required `session_service`**, and gained
+   `auto_create_session: bool = False` in 2.5.0. `blogbrief run` builds `Runner` +
+   `InMemorySessionService` explicitly rather than using `InMemoryRunner`, because the session has
+   to be created *with initial state* (`{run_id, force, since}`) before the first event — that
+   seeding is the entire link between spec 11.1 step 7 and every stage's `_activate_run`.
+3. **`module.root_agent` is built lazily through PEP 562 `__getattr__`.** Agent Engine locates the
+   entrypoint by attribute access, but building it eagerly would make *importing* `blogbrief.agent`
+   require a valid `config/sources.yaml` with three model names in it — which would break every
+   test that imports the module. `__getattr__` gives both: `import blogbrief.agent` is free of side
+   effects, `from blogbrief.agent import root_agent` returns a fully assembled pipeline.
+
+### What surprised me
+
+1. **`FakeLlm` is deterministic per *article id*, and article ids are `uuid4`.** The first version of
+   the determinism test ran two pipelines over two independent databases and compared the reports.
+   It failed, correctly: the ids differ, so `FakeLlm`'s SHA-256-derived dimensions differ, so the
+   ranking and the word allocations differ. The determinism claim has to be scoped to *identical
+   article ids* — which the golden test pins byte-for-byte (fixed ids, fixed date) and the smoke
+   test pins as "same articles ⇒ same decisions". Worth remembering before writing any future
+   "deterministic" assertion against this pipeline.
+2. **The same uuid4 problem makes editorial *thresholds* unusable in the smoke test.** `FakeLlm`'s
+   relevance is uniform-ish over `[0.35, 0.95]`, so a threshold anywhere in that range would make
+   the smoke test's coverage depend on which uuid the database handed out — three articles at the
+   default `fetch_full_text_threshold=0.40` gives roughly a one-in-four chance of a flake. The
+   smoke config opens the thresholds to `0.0` and leaves threshold behaviour to the unit tests,
+   with a comment saying so.
+3. **Spec 12's footer needs Markdown hard line breaks.** The five count lines are separate lines in
+   the spec's example, but without two trailing spaces on each Markdown collapses them into one
+   paragraph. The template emits them and a test asserts every line but the last carries them —
+   invisible in a diff, load-bearing in a renderer.
+4. **Parsing the brief had to move inside the stage's `try`.** `RenderReportAgent` originally
+   validated `state["brief"]` before entering the block that calls `_fail_run`, so an invalid brief
+   raised the right error and left a `running` row behind forever. Caught by the test that asserts
+   the run is `failed` afterwards, not by the one that asserts the raise.
+
+### Judgement calls the spec/plan leave open
+
+1. **`final_score` is recomputed at selection time, not read from `article_scores`.** The stored
+   column records what the formula produced when the score was written; ranking recomputes it from
+   the stored dimensions under the weights in force *now* (`scoring.formula.compute_final_score`).
+   So retuning `editorial.technical_weight` retunes tomorrow's report without rewriting a single
+   row, which is what plan §1's "application code computes `final_score`, ranks, and selects" reads
+   like from the ranking side. Deviation worth naming: the stored `final_score` and the ranking can
+   disagree after a config change. There is an integration test that flips the editorial split and
+   watches the winner change.
+2. **The candidate pool is every `summarized` article, not this run's `summary_ids`.** Spec 15.4:
+   "`summarized` articles MAY be selected without repeating summarization". So a run that
+   summarized three articles and then crashed before rendering has those three picked up tomorrow.
+   `state["summary_ids"]` is read for logging only, which is a deliberate departure from how every
+   other stage treats its input key.
+3. **`reported` is the entire cross-run dedup mechanism, and three layers have to agree.**
+   Discovery skips known canonical URLs, the content stage's `CLASSIFIED_ELIGIBLE_STATES` excludes
+   `reported`, and the selector's pool excludes it too — but only for reports *earlier* than the
+   one being generated, see "The same-day rerun defect" below. `--force` reopens only the last of
+   those (`FORCED_ELIGIBLE_STATES`). The smoke test asserts all three at once by running the
+   pipeline twice and checking that nothing was re-fetched or re-summarized.
+4. **The word budget is split, once, in one function.** `editorial.report_word_budget` covers the
+   whole report body, but the synthesis prompt was already telling the model to stay within
+   `max(80, budget // 4)` words of connective prose. That expression is now
+   `scoring.selector.connective_word_reserve`, imported by `prompts/synthesize.py`, and the
+   selector spends `budget - reserve` on articles. A unit test asserts the two halves sum to the
+   configured budget, so they cannot drift.
+5. **`estimated_report_words` is clamped to 40–200 before it costs anything.** Spec 11.11's schema
+   *describes* that range in a field description and nothing enforces it. One article claiming 5,000
+   words would otherwise consume the entire budget by itself.
+6. **The top-ranked eligible article is always selected, whatever it claims to cost.** Spec 11.16
+   reserves the empty report for "no articles qualified"; one over-long estimate is not that.
+7. **The fill pass continues past an article that does not fit.** Spec 11.13 says to *fill* the
+   budget, so a 200-word article that overflows does not end the pass while a 50-word one behind it
+   would still fit. Deterministic either way; this one wastes less of the budget.
+8. **The diversity pass changes which articles appear, never their order.** The selected set is
+   re-sorted into spec 11.13's rank order at the end, so a low-scored article pulled in for source
+   diversity still appears where its score puts it.
+9. **A selected article the brief never mentioned is still reported**, as a "Worth noting" mention
+   in rank order. M5's `require_valid_brief` already logs "the renderer will place them"; the
+   alternative — dropping it — would make the rendered report disagree with `report_items`.
+10. **The empty report's statement is application text, not model text.** Spec 11.16 wants "a
+    statement that no sufficiently relevant updates were found"; `render.EMPTY_STATEMENT` says
+    exactly that, every time, instead of depending on what synthesis wrote for a day with nothing
+    in it. The empty report skips "Key themes" entirely and renders only what spec 11.16 lists:
+    date, statement, counts.
+11. **`reports.word_count` counts the content, not the rendered file.** The file contains the
+    reading time, which is derived from the word count — counting the output would be circular.
+    Headings, links, and the footer are chrome and are not counted.
+12. **The renderer finalizes the run.** Spec 11.15 step 6 says so, and the ordering matters for M7:
+    `PushStateAgent` uploads the SQLite files *after* this stage, so the run must already be closed
+    out when it does. It is a constructor flag (`finalize_run`) for a caller that would rather close
+    the run itself.
+13. **A rerun on the same date replaces the `reports` row, not just the file.** `reports` has no
+    unique constraint on `report_date` (spec 9.2), so the replacement is explicit — otherwise a
+    day's reruns would accumulate rows behind a single file.
+14. **`--dry-run` mutates nothing at all, including the `runs` row.** Discovery needs a `sources`
+    upsert and a run row to compute a candidate count; both are created inside a transaction that
+    is then **rolled back**. Spec 9.2's `dry_run` run status therefore stays unused — "without
+    state mutation" (spec 14.3) has to mean nothing survives the command if the printed number is
+    to be worth anything. The trade: the count is against whatever BlogWatcher already knows, since
+    a dry run does not scan.
+15. **`run` resolves the BlogWatcher binary eagerly.** Binary resolution is lazy everywhere else so
+    that `sync --dry-run` works on a machine without it (spec 8.4). Spec 11.1 step 4 says a run must
+    "verify that the BlogWatcher executable is available", and doing it up front means a missing
+    binary fails before a `runs` row exists rather than three stages in.
+16. **Spec 11.1's order has one unavoidable inversion.** Step 1 is the lock and step 2 is
+    configuration validation, but `paths.lock_file` is *in* the configuration. Config is loaded
+    first; everything else follows the spec's order.
+
+### The same-day rerun defect (found on real data, 2026-07-27)
+
+Two specs pulled against each other and status-based dedup lost. A second run on the same day
+excluded the morning report's four articles as `reported` (spec 15.4), picked ranks **#5–8**, and
+then replaced the morning report with them (spec 11.15) — the day silently demoted itself, and the
+top four became **orphans**: `reported`, but in no `report_items` row after the replacement deleted
+them, so excluded from every future report as well. The fix moves the question from status to
+membership: an article is already-reported when it appears in a report dated *earlier* than the one
+being generated (a correlated `NOT EXISTS` in `scoring.selection.load_candidates`), which lets the
+replaced report's members contest their places again and heals existing orphans. `RankSelectAgent`
+now takes the same `report_date` `RenderReportAgent` does, and `build_root_agent` hands both the
+same value — two stages disagreeing about the date would reintroduce the bug.
+
+### Deferred
+
+- **`SyncSourcesAgent` (plan §3) is not in `root_agent`.** Spec 11.2's reconciliation runs in
+  `cli.py` before the pipeline starts, sharing `_reconcile_sources` with `blogbrief sync`. A
+  deployed run has no CLI in front of it, so M7 needs this stage ahead of `BlogWatcherScanAgent`;
+  until then the deployed path is "sync from the CLI, then run". This is the one plan §3 stage M6
+  did not build, and it is called out in `agent.py` next to the two `PullState`/`PushState` seams.
+- **`PullStateAgent` / `PushStateAgent` are M7's**, as planned. `agent.py` marks both insertion
+  points with comments; nothing between them changes when they land.
+- **No Alembic migration was needed.** `reports` and `report_items` were both in M1's initial
+  schema, and nothing in M6 added a column. Confirmed by running the whole suite against a
+  migrated scratch database.
+- **The report is written before its rows are committed**, which is the order spec 11.15 gives
+  (render/rename, then persist). The write is atomic, so the worst case is a report file with no
+  `reports` row; a rerun on the same date replaces both. Making the two genuinely transactional
+  would need a two-phase write and is not worth it for a daily batch.
+- **Selection has no per-source cap.** Spec 11.13 names a *minimum* number of distinct sources and
+  a maximum per topic, but nothing bounds how much of one report a single prolific blog can be.
+  Not a problem at 5–10 sources; revisit if one source starts dominating.
+- **`--verbose` does not yet add "selection diagnostics" to stdout** (spec 14.3 lists them). They
+  are all in the logs at INFO — selection counts, exclusion reasons, the word budget — so the
+  information exists; it is the routing that is missing.
+
+### Real-model verification (prepared, NOT run)
+
+Nothing in this milestone calls a model, so there is no new script to run. What is worth doing by
+hand before M7 is one **real end-to-end run against Gemini on Vertex** — the first time the report
+will be rendered from prose a real model wrote, and the first time `--dry-run`'s candidate count
+will be measured against a real BlogWatcher database:
+
+```bash
+# One-time, if not already done
+gcloud auth application-default login
+export GOOGLE_GENAI_USE_VERTEXAI=true
+export GOOGLE_CLOUD_PROJECT=<your-project>
+export GOOGLE_CLOUD_LOCATION=us-central1
+
+# 1. Preconditions and the candidate count, with no model call and no writes
+uv run blogbrief validate
+uv run blogbrief run --dry-run --verbose
+
+# 2. The real thing (expect multi-minute; M5 measured 16-22s per gemini-2.5-pro call)
+uv run blogbrief run --verbose
+cat reports/$(date -u +%F).md
+
+# 3. The M6 claim: run it again and confirm the second report is empty
+uv run blogbrief run --verbose
+```
+
+Two things to watch, both carried over from M5's measurements: classification should be pointed at
+`gemini-2.5-flash` (`llm.classification_model`) because 25 sequential batches of `pro` is ~9
+minutes on its own; and the whole run's wall time is the input to plan §8's still-open Agent Engine
+invocation-timeout question.
+
+### Incident: the first real run hung forever mid-summarization (2026-07-27, FIXED)
+
+The run above was made, and it never finished. Suite went **752 → 780 tests**.
+
+**What happened.** `uv run blogbrief run` against real Gemini on Vertex started at 12:54 local.
+Classification (4 flash batches) and fetching (76 fetches) completed normally. Summarization of 62
+articles ran at ~9 articles/min — calls of 15–25s each on `gemini-2.5-pro` at
+`summarization_concurrency: 3` — until **13:02:01, when all three concurrent slots went silent at
+the same instant**. No completions, no errors, no retries, for 35+ minutes, until it was killed by
+hand.
+
+**Root cause.** A network-level interruption killed the three in-flight HTTPS connections *without
+a reset*. Nothing ever came back on those sockets, and `llm/client.py` set **no per-call timeout**,
+so all three `await`s simply never returned. Spec 13.2's retry policy was irrelevant: it only ever
+sees a call that *returns*, and these did not. Simultaneity across exactly the three busy slots is
+the tell — one hung call is a provider problem, three at one instant is the transport underneath
+all of them.
+
+**Aggravating factor.** The summarization stage wrote everything to SQLite at stage end, so its
+single commit was all-or-nothing. The kill therefore also destroyed roughly **20 completed
+summaries and every `llm_calls` row for them** — eight minutes of paid model output, and the
+telemetry that would have made the timeline easier to reconstruct.
+
+**Fix 1 — a per-attempt ceiling (`llm.request_timeout_seconds`, default 120s).**
+`StructuredLlmClient` wraps the model call in `asyncio.wait_for`. The default is set against
+measurement, not intuition: real summary calls ran 15–25s (largest 25s at 12.7k input tokens), so
+120s is ~5x the observed worst case and fires only on something genuinely stuck. Deliberately a
+*new* knob rather than a reuse of `processing.request_timeout_seconds` (30s), which bounds an
+article HTTP fetch — a 25s model call would trip it constantly. Expiry maps onto spec 13.3's
+existing `LLM_TIMEOUT`, which is already in `RETRYABLE_ERRORS`, so the timeout needs **no new code
+path at all**: it retries per spec 13.2 and, once the budget is spent, lands in `llm_calls` as a
+failed call exactly like a refusal. `wait_for` also *cancels* the dead attempt, so an abandoned
+connection stops occupying one of the three concurrency slots.
+
+**Fix 2 — durable progress.** `summarization.py` now commits each article's summary, score, state
+transition, and `llm_calls` row as that article's call returns; `classification.py` commits per
+batch. The concurrency question this raises is real — bounded coroutines share one `Session`, and
+`Session` is not reentrant. What makes it safe is not luck: **the persist step contains no
+`await`**, so between a call returning and its `commit()` finishing, asyncio cannot schedule
+another task. That is the "single writer draining a results queue" design with the queue elided
+because the drain is synchronous, and it is stated as an invariant in the module docstring —
+anyone adding an `await` inside `_persist_one` must reintroduce a real queue. Both session
+factories already use `expire_on_commit=False`, so committing mid-pass does not expire the other
+pending rows. Reported ids are still built by iterating the input order, so a concurrent stage
+stays deterministic. `asyncio.gather` moved to `return_exceptions=True` with a re-raise pass, so a
+database failure in one writer cannot propagate while sibling writers are still mid-write against
+a session the caller is about to roll back.
+
+**The `created_at` anomaly: a real bug, but not the suspected one.** All four classification
+`llm_calls` rows shared a byte-identical `created_at` of `16:54:29.526608` despite each call
+taking ~20s. It was **not** a column default evaluated at definition time — `db/models.py` gives
+`created_at` no default at all, and `record_llm_call` takes the value from its caller. It was the
+orchestrators: each computed `timestamp = _naive(now)` once at stage start and passed that same
+value to every row it wrote. `16:54:29.526608 UTC` is 12:54:29 local — the moment the classify
+stage began, stamped onto rows that finished at 12:54:49, 12:55:09, and so on. `latency_ms` was
+always correct, so nothing was unrecoverable, but "when did this call happen" was unanswerable.
+Both stages now read a clock per call/batch (injectable as `clock=` so tests stay deterministic),
+which is a change per-call commits would have made obvious anyway.
+
+**The generalizable lesson: an offline suite cannot catch a missing timeout, because `FakeLlm`
+always answers.** 752 tests, every one of them green, and not one produced an `await` that does
+not return — the failure mode was structurally invisible. The new tests use a `HangingLlm` that
+awaits an `asyncio.Event` nobody sets, which is precisely what a killed-without-reset connection
+looks like from the application's side. The same blind spot applies to any test double: a double
+that always answers cannot exercise the code that runs when nothing answers. Both fixes were
+confirmed by disabling them and watching the new tests fail — the durability tests fail with 6
+assertion errors, and the timeout tests hang the suite until the runner kills it, which is the
+incident reproduced in miniature.
+
+**Still open, deliberately.** The synthesis stage is a real `LlmAgent` (spec 13.5: one call per
+report) and so does not go through `StructuredLlmClient` — it has no timeout. One hung synthesis
+call would hang a run the same way, though the blast radius is one call rather than three slots.
+Bounding it means reaching into the Gemini client's `http_options`, which is not something this
+offline suite can verify; it is the natural next piece of work here.
+
+### Incident: a listing card rendered as an article heading (2026-07-27, FIXED)
+
+The same first real report shipped one polluted heading, and the pollution was in the *data*, not
+the renderer. `reports/2026-07-27.md` line 13 read `### FeaturedHow we contain Claude across
+productsAs agents grow more capable, ...` — a 241-character badge + headline + teaser run-on with no
+delimiters, because BlogWatcher discovers the Anthropic Engineering source by **scraping**
+(`scrape_selector: a[href^="/engineering/"]`) rather than from a feed, so the "title" it reports is
+the visible text of the whole listing-page card. A read-only survey of both databases found this to
+be the only such row — 1 of 107 in `blogbrief.db`, 1 of 738 in `blogwatcher.db`, no embedded
+newlines, no untrimmed or double-spaced titles anywhere, and the longest genuine title 121
+characters — which matches the diagnosis exactly: 22 of 23 sources have a feed, and only the
+scraped one is affected. BlogWatcher is a pinned external binary, so the repair is two applications
+of one pure function, `content.titles.sanitize_title` (control characters to spaces, whitespace
+collapsed, capped at `constants.MAX_ARTICLE_TITLE_CHARS = 160` on a word boundary with a visible
+ellipsis): `ingestion.persistence` sanitizes every write to `articles.title`, and
+`report.render.load_report_articles` sanitizes again on the way out, so rows stored before the fix
+render acceptably with no data migration — and a re-upsert of an affected article now repairs the
+stored row as an ordinary descriptive-field refresh. The cap is chosen against the data (30% above
+the longest real title) rather than picked round, and the sanitizer deliberately does **not** try to
+recover the real headline from the card: the only signal is the invisible `productsAs` casing
+boundary, and a heuristic for that would corrupt legitimate titles like "eBPF for iOS" while making
+the pollution harder to notice. Suite went **780 → 799 tests**, and the two golden report fixtures
+are unchanged byte-for-byte — which is the property that matters, since a sanitizer that alters a
+clean title is a worse defect than the one it fixes. Left alone deliberately: the three prompt
+builders read `articles.title` straight from the row, so an already-stored polluted title still
+reaches a model as fenced untrusted data (harmless, and self-correcting once the row is refreshed),
+and `reports/2026-07-27.md` keeps its bad heading as the historical artifact it is.
+
 ## M5 — ADK LLM stages (2026-07-26, COMPLETE)
 
 Built the three LLM stages (spec 11.8 classification, 11.11 full-content score + summary, 11.14

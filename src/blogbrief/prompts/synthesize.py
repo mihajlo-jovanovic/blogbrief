@@ -22,6 +22,7 @@ from dataclasses import dataclass, field
 
 from blogbrief.config import Config
 from blogbrief.prompts import context
+from blogbrief.scoring.selector import connective_word_reserve
 
 VERSION = "daily-synthesis-v1"
 
@@ -109,8 +110,10 @@ def build_prompt(
 ) -> SynthesisPrompt:
     """Build the single synthesis user turn (spec 11.14).
 
-    `word_budget` overrides `editorial.report_word_budget`; M6's selector
-    computes a per-report allocation and will pass it through.
+    `word_budget` overrides `editorial.report_word_budget`. The share of it the
+    model is asked to stay within is `scoring.selector.connective_word_reserve`
+    -- the same function the selector subtracts before spending the rest on
+    articles, so the two halves of the budget cannot drift apart.
     """
     budget = word_budget if word_budget is not None else config.editorial.report_word_budget
     ids = tuple(article.article_id for article in articles)
@@ -122,8 +125,8 @@ def build_prompt(
         "WORD ALLOCATION\n"
         f"- The whole report body is {budget} words. Your headline, key_themes, "
         "and section overviews together must fit within roughly "
-        f"{max(80, budget // 4)} words; the per-article prose is rendered from "
-        "the summaries you were given, not from you.\n\n"
+        f"{connective_word_reserve(budget)} words; the per-article prose is "
+        "rendered from the summaries you were given, not from you.\n\n"
         f"SELECTED ARTICLES ({len(articles)})\n"
         f"- Use exactly these {len(ids)} article id(s), each exactly once: "
         f"{', '.join(ids) if ids else '(none)'}\n\n"

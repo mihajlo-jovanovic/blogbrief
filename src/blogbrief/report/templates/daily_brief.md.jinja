@@ -1,0 +1,65 @@
+{#
+  Spec 12's Markdown report format, and spec 11.16's empty-report variant.
+
+  This template is the only place the report's shape is written down. Spec
+  11.15 requires it: "Render the final file using Jinja2. The LLM MUST NOT
+  generate final Markdown syntax."
+
+  The environment sets `trim_blocks` and `lstrip_blocks`, so a `{% ... %}` line
+  contributes no whitespace of its own and every blank line below is
+  deliberate. The footer's two trailing spaces are Markdown hard line breaks --
+  without them the five count lines collapse into one paragraph.
+-#}
+# Daily Blog Brief — {{ report.long_date }}
+{% if report.is_empty %}
+
+_{{ empty_statement }}_
+{% else %}
+
+_{{ report.subtitle }}_
+
+## Key themes
+
+{{ report.key_themes }}
+{% for section in report.sections %}
+
+## {{ section.title }}
+{% if section.overview %}
+
+{{ section.overview }}
+{% endif %}
+{% for article in section.articles %}
+
+### {{ article.title }}
+
+{{ article.summary }}
+
+**Why it matters:** {{ article.why_it_matters }}
+{% if article.technical_details %}
+
+**Technical details:**
+
+{% for detail in article.technical_details %}
+- {{ detail }}
+{% endfor %}
+{% endif %}
+
+[Read the original]({{ article.url }})
+{% endfor %}
+{% endfor %}
+{% if report.worth_noting %}
+
+## Worth noting
+
+{% for article in report.worth_noting %}
+- [{{ article.title | link_text }}]({{ article.url }}) — {{ article.key_takeaway }}
+{% endfor %}
+{% endif %}
+{% endif %}
+
+---
+
+{% for line in report.footer_lines %}
+{{ line }}{% if not loop.last %}  {% endif %}
+
+{% endfor %}

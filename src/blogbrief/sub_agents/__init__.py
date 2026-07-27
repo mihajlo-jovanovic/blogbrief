@@ -17,7 +17,9 @@ are `BaseAgent` drivers because they fan out over N model calls, which a
 `classify.ClassifyPreviewsAgent`'s docstring. Synthesis is one call per report
 and is therefore a real `LlmAgent`, built by `build_synthesize_agent`.
 
-The `root_agent` that assembles the whole sequence arrives in M6.
+Milestone 6 added the two deterministic tail stages -- selection (spec
+11.12-11.13) and rendering (spec 11.15) -- and `blogbrief.agent.build_root_agent`
+assembles all eight into plan §3's `SequentialAgent`.
 """
 
 from __future__ import annotations
@@ -26,6 +28,8 @@ from blogbrief.sub_agents.blogwatcher_scan import BlogWatcherScanAgent
 from blogbrief.sub_agents.candidate_discovery import CandidateDiscoveryAgent
 from blogbrief.sub_agents.classify import ClassifyPreviewsAgent
 from blogbrief.sub_agents.fetch_extract import FetchExtractAgent
+from blogbrief.sub_agents.rank_select import RankSelectAgent
+from blogbrief.sub_agents.render_report import RenderReportAgent
 from blogbrief.sub_agents.summarize import SummarizeArticlesAgent
 from blogbrief.sub_agents.synthesize import build_synthesize_agent
 
@@ -34,6 +38,8 @@ __all__ = [
     "CandidateDiscoveryAgent",
     "ClassifyPreviewsAgent",
     "FetchExtractAgent",
+    "RankSelectAgent",
+    "RenderReportAgent",
     "SummarizeArticlesAgent",
     "build_synthesize_agent",
 ]

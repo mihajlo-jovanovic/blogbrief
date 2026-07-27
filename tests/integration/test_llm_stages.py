@@ -29,13 +29,14 @@ from blogbrief import constants
 from blogbrief.blogwatcher.repository import BlogWatcherArticle
 from blogbrief.config import Config
 from blogbrief.db.models import Article as ArticleRow
+from blogbrief.db.models import ArticleScore as ArticleScoreRow
 from blogbrief.db.models import ArticleSummary as ArticleSummaryRow
 from blogbrief.db.models import LLMCall as LLMCallRow
 from blogbrief.errors import LLMConfigurationError, LLMInvalidStructuredOutput
 from blogbrief.ingestion.dependencies import IngestionDependencies
 from blogbrief.ingestion.runs import get_run
 from blogbrief.llm.client import StructuredLlmClient
-from blogbrief.llm.fake import FakeLlm
+from blogbrief.llm.fake import FakeLlm, deterministic_responder
 from blogbrief.schemas import BriefSection, DailyBrief
 from blogbrief.sub_agents import state_keys
 from blogbrief.sub_agents.classify import ClassificationError, ClassifyPreviewsAgent
@@ -256,6 +257,160 @@ def test_the_summarize_escalation_can_be_turned_on(harness: Harness) -> None:
 
     with harness.session_factory() as session:
         assert get_run(session, run_id).error_code == "SUMMARIZATION_ALL_FAILED"
+
+
+# ---------------------------------------------------------------------------
+# Interrupted runs (incident 2026-07-27)
+#
+# Through the real agent, whose `deps.session_scope()` rolls back on any
+# exception -- which is exactly why the killed run lost ~20 finished summaries
+# when the stage still committed only at the end.
+# ---------------------------------------------------------------------------
+
+
+class ProcessKilled(BaseException):
+    """The SIGINT that ended the 2026-07-27 run, not an application error."""
+
+
+def serial_harness(harness: Harness) -> Harness:
+    """The same harness with `summarization_concurrency: 1`.
+
+    Determinism, not caution: with one slot the articles are summarized in
+    `pending` order, so "the first two survived" is a claim a test can make.
+    """
+    config = harness.config.model_copy(deep=True)
+    config.processing.summarization_concurrency = 1
+    return Harness(
+        config=config,
+        deps=IngestionDependencies(
+            config=config,
+            adapter=FakeIngestionAdapter(),
+            session_factory=harness.session_factory,
+        ),
+        session_factory=harness.session_factory,
+    )
+
+
+def killed_after(count: int) -> Callable[[Any], Any]:
+    answered = 0
+
+    def responder(request: Any) -> Any:
+        nonlocal answered
+        if answered >= count:
+            return ProcessKilled("killed mid-stage")
+        answered += 1
+        return deterministic_responder(request)
+
+    return responder
+
+
+def test_a_kill_mid_summarization_keeps_the_summaries_already_committed(
+    harness: Harness,
+) -> None:
+    serial = serial_harness(harness)
+    run_id = seed_run(serial.session_factory, serial.config)
+    ids = add_articles(serial.session_factory, run_id, *fetched_articles(4))
+
+    with pytest.raises(ProcessKilled):
+        drive(
+            SummarizeArticlesAgent(
+                deps=serial.deps, client=serial.client(FakeLlm(responder=killed_after(2)))
+            ),
+            initial_state={state_keys.RUN_ID: run_id, state_keys.FETCHED_IDS: ids},
+            session_id="summarize-killed",
+        )
+
+    with serial.session_factory() as session:
+        summaries = {row.article_id for row in session.scalars(select(ArticleSummaryRow)).all()}
+    assert summaries == set(ids[:2])
+    assert len(serial.llm_calls()) == 2
+    assert [serial.row(article_id).status for article_id in ids] == [
+        constants.ARTICLE_STATE_SUMMARIZED,
+        constants.ARTICLE_STATE_SUMMARIZED,
+        constants.ARTICLE_STATE_FETCHED,
+        constants.ARTICLE_STATE_FETCHED,
+    ]
+
+
+def test_a_re_run_after_a_kill_finishes_the_job_without_duplicating_it(
+    harness: Harness,
+) -> None:
+    """Spec 15.4 resumption plus the re-run contract `RankSelectAgent` relies
+    on: every article summarized exactly once across the two attempts."""
+    serial = serial_harness(harness)
+    run_id = seed_run(serial.session_factory, serial.config)
+    ids = add_articles(serial.session_factory, run_id, *fetched_articles(4))
+
+    with pytest.raises(ProcessKilled):
+        drive(
+            SummarizeArticlesAgent(
+                deps=serial.deps, client=serial.client(FakeLlm(responder=killed_after(2)))
+            ),
+            initial_state={state_keys.RUN_ID: run_id, state_keys.FETCHED_IDS: ids},
+            session_id="summarize-killed-first",
+        )
+
+    resumed = FakeLlm()
+    state = drive(
+        SummarizeArticlesAgent(deps=serial.deps, client=serial.client(resumed)),
+        initial_state={state_keys.RUN_ID: run_id, state_keys.FETCHED_IDS: ids},
+        session_id="summarize-resumed",
+    )
+
+    assert resumed.call_count == 2, "the committed half must not be re-sent to the model"
+    assert sorted(state[state_keys.SUMMARY_IDS]) == sorted(ids[2:])
+
+    with serial.session_factory() as session:
+        summaries = [row.article_id for row in session.scalars(select(ArticleSummaryRow)).all()]
+        scores = [
+            row.article_id
+            for row in session.scalars(
+                select(ArticleScoreRow).where(
+                    ArticleScoreRow.stage == constants.SCORE_STAGE_FULL_CONTENT
+                )
+            ).all()
+        ]
+    assert sorted(summaries) == sorted(ids)
+    assert len(summaries) == len(set(summaries)), "no duplicate summaries after the re-run"
+    assert sorted(scores) == sorted(ids)
+    assert len(scores) == len(set(scores)), "no duplicate full-content scores"
+    assert len(serial.llm_calls()) == 4, "two before the kill, two after"
+
+
+def test_a_kill_mid_classification_keeps_the_batches_already_committed(
+    harness: Harness,
+) -> None:
+    run_id = seed_run(harness.session_factory, harness.config)
+    ids = add_articles(harness.session_factory, run_id, *({"slug": f"c{i}"} for i in range(6)))
+
+    with pytest.raises(ProcessKilled):
+        drive(
+            ClassifyPreviewsAgent(
+                deps=harness.deps, client=harness.client(FakeLlm(responder=killed_after(2)))
+            ),
+            initial_state={state_keys.RUN_ID: run_id, state_keys.TO_CLASSIFY_IDS: ids},
+            session_id="classify-killed",
+        )
+
+    assert len(harness.llm_calls()) == 2
+    still_new = [
+        article_id
+        for article_id in ids
+        if harness.row(article_id).status == constants.ARTICLE_STATE_DISCOVERED
+    ]
+    assert len(still_new) == 2, "batch 3's articles are untouched and resume next run"
+
+    resumed = FakeLlm()
+    drive(
+        ClassifyPreviewsAgent(deps=harness.deps, client=harness.client(resumed)),
+        initial_state={state_keys.RUN_ID: run_id, state_keys.TO_CLASSIFY_IDS: ids},
+        session_id="classify-resumed",
+    )
+    assert resumed.call_count == 1
+    with harness.session_factory() as session:
+        scored = [row.article_id for row in session.scalars(select(ArticleScoreRow)).all()]
+    assert sorted(scored) == sorted(ids)
+    assert len(scored) == len(set(scored))
 
 
 # ---------------------------------------------------------------------------
