@@ -289,8 +289,72 @@ def build_synthesize_agent(
 
 
 def _generate_config(config: Config) -> genai_types.GenerateContentConfig:
-    """`llm.temperature` -- 0 by default, because the brief must reproduce."""
-    return genai_types.GenerateContentConfig(temperature=config.llm.temperature)
+    """`llm.temperature`, plus the wall-clock ceiling this stage used to lack.
+
+    Temperature is 0 by default, because the brief must reproduce.
+
+    ### The timeout, and why it is expressed here
+
+    The 2026-07-27 incident (LEARNINGS, M6) was three summarization calls
+    parked forever on connections a network interruption had killed without a
+    reset. The fix was `llm.request_timeout_seconds`, applied by
+    `StructuredLlmClient._generate_bounded` -- which covers classification and
+    summarization, because those are *driven* calls. Synthesis is a real
+    `LlmAgent`, so ADK makes the call and nothing of ours wraps the await: it
+    was the one LLM call in the pipeline with no ceiling at all.
+
+    Three routes were checked against the installed
+    `google-adk==2.5.0`/`google-genai`, and only one of them is both correct
+    and non-invasive:
+
+    1. **`Gemini(http_options=...)` -- does not exist.** ADK 2.5.0's
+       `google/adk/models/google_llm.py` declares `model`, `client_kwargs`,
+       `base_url`, `speech_config`, `use_interactions_api`, and
+       `retry_options`; there is no `http_options` field, and the class
+       docstring says so outright ("To set `google.genai.Client` options ADK
+       doesn't expose as fields directly (location, project, credentials,
+       http_options, etc.), subclass `Gemini` and override the `api_client`
+       property").
+    2. **`Gemini(client_kwargs={"http_options": ...})` -- works, but clobbers.**
+       `Gemini.api_client` builds `HttpOptions(headers=self._tracking_headers(),
+       retry_options=..., base_url=...)` and then does
+       `kwargs.update(self.client_kwargs)`, so passing `http_options` there
+       replaces the whole object, dropping ADK's tracking headers and resolved
+       base URL. Also model-specific: it would not apply to a `FakeLlm`.
+    3. **`GenerateContentConfig.http_options` -- the one used.** ADK copies the
+       agent's `generate_content_config` onto the outgoing `LlmRequest` and
+       then *adds to* whatever `http_options` it finds
+       (`google_llm.py`: "if not llm_request.config.http_options:
+       llm_request.config.http_options = types.HttpOptions()", then sets
+       `.headers` and `.api_version` on it), so our timeout survives and the
+       tracking headers still get merged. `google-genai`'s
+       `models.generate_content` passes `config.http_options` down as the
+       per-request options, `patch_http_options` layers them over the client's,
+       and the result becomes the httpx/aiohttp request timeout
+       (`_api_client.py`: `timeout_in_seconds =
+       get_timeout_in_seconds(patched_http_options.timeout)`). It also sets an
+       `X-Server-Timeout` header, so the server knows too.
+
+    **`HttpOptions.timeout` is in milliseconds** (`google/genai/types.py`:
+    "Timeout for the request in milliseconds", and `get_timeout_in_seconds`
+    divides by 1000), while `llm.request_timeout_seconds` is in seconds -- so
+    it is converted here. That unit mismatch is the entire reason this is a
+    named function with a docstring rather than one more constructor argument.
+
+    `LlmAgent.validate_generate_content_config` rejects `tools`,
+    `system_instruction`, and `response_schema` on this object; `http_options`
+    is not among them.
+    """
+    timeout_seconds = config.llm.request_timeout_seconds
+    http_options = (
+        genai_types.HttpOptions(timeout=int(timeout_seconds * 1000))
+        if timeout_seconds > 0
+        else None
+    )
+    return genai_types.GenerateContentConfig(
+        temperature=config.llm.temperature,
+        http_options=http_options,
+    )
 
 
 def _parse_brief(llm_response: LlmResponse) -> DailyBrief:

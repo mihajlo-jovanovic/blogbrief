@@ -29,8 +29,14 @@ deployment/bin/*
 !deployment/bin/.gitkeep
 deployment/m0_spike/spike_agent/bin/
 
+# Staging tree deploy.py rebuilds from src/ on every run (M7)
+deployment/build/
+
 # Claude Code personal settings (machine-specific paths)
 .claude/settings.local.json
 
 # Local DB/report backups
 data/backup*/
+
+# Agent worktrees
+.claude/worktrees/

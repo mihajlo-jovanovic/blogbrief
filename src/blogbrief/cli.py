@@ -52,10 +52,6 @@ from blogbrief.blogwatcher.schema import validate_blogwatcher_schema
 from blogbrief.blogwatcher.sync import (
     SyncPlan,
     SyncResult,
-    build_desired_sources,
-    disabled_canonical_urls,
-    execute_plan,
-    plan_sync,
     source_statuses,
 )
 from blogbrief.config import (
@@ -77,6 +73,7 @@ from blogbrief.errors import (
 from blogbrief.ingestion import runs as run_records
 from blogbrief.ingestion.dependencies import IngestionDependencies, build_ingestion_dependencies
 from blogbrief.ingestion.discovery import discover_candidates
+from blogbrief.ingestion.sources import apply_sync_plan, build_sync_plan
 from blogbrief.logging_config import configure_logging, get_logger, set_run_id
 from blogbrief.sub_agents import state_keys
 
@@ -190,12 +187,7 @@ def sync(
     _logger.info("synchronizing sources from %s (dry_run=%s)", path, dry_run)
 
     repository = _open_blogwatcher_repository(loaded)
-    plan = plan_sync(
-        desired=build_desired_sources(loaded),
-        existing=repository.list_sources(),
-        disabled=disabled_canonical_urls(loaded),
-        allowed_schemes=loaded.network.allowed_schemes,
-    )
+    plan = build_sync_plan(loaded, repository.list_sources())
 
     if dry_run:
         # Spec 8.4: printing the plan must not change BlogWatcher state --
@@ -222,16 +214,14 @@ def _reconcile_sources(
 ) -> tuple[SourceUpsertResult, SyncResult]:
     """Spec 11.2's synchronization, shared by `sync` and `run`.
 
-    The order is the spec's: the application `sources` table first, then
-    BlogWatcher reconciliation. Both `sync` and `run` need exactly this, and
-    `run` must abort before its scan if it fails -- which it does by letting the
-    error propagate.
+    The order is the spec's -- the application `sources` table first, then
+    BlogWatcher reconciliation -- and lives in `ingestion.sources` so M7's
+    `SyncSourcesAgent` performs the identical two writes in the identical
+    order. `run` must abort before its scan if it fails, which it does by
+    letting the error propagate.
     """
     with Session(engine) as session:
-        upsert = upsert_sources(session, loaded)
-        session.commit()
-    result = execute_plan(plan, _make_client(loaded))
-    return upsert, result
+        return apply_sync_plan(loaded, plan, session=session, client=_make_client(loaded))
 
 
 def _echo_sync_result(upsert: SourceUpsertResult, result: SyncResult) -> None:
@@ -289,12 +279,7 @@ def run(
         upgrade_to_head(loaded.paths.application_database)  # step 6
         engine = create_application_engine(loaded.paths.application_database)
         try:
-            plan = plan_sync(
-                desired=build_desired_sources(loaded),
-                existing=repository.list_sources(),
-                disabled=disabled_canonical_urls(loaded),
-                allowed_schemes=loaded.network.allowed_schemes,
-            )
+            plan = build_sync_plan(loaded, repository.list_sources())
             if dry_run:
                 _dry_run(loaded, plan, engine=engine, since=since_date, force=force)
             else:

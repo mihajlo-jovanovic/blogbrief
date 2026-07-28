@@ -1,0 +1,152 @@
+{
+  "eval_set_id": "classify_golden",
+  "name": "BlogBrief preview classification (golden)",
+  "description": "Spec 11.8 preview triage: relevance bands for clearly-relevant, clearly-irrelevant, terse, and marketing previews, plus one batch. Prompt version: preview-classifier-v1.",
+  "eval_cases": [
+    {
+      "eval_id": "clearly-relevant-technical",
+      "conversation": [
+        {
+          "invocation_id": "clearly-relevant-technical",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "READER INTERESTS\n- AI agents\n- LLM infrastructure and evaluation\n- software architecture\n- platform engineering\n- cybersecurity\n\nEDITORIAL CALIBRATION\n- technical_depth is weighted 0.70 and commentary_value 0.30 within the editorial component.\n- The final score, which this application computes (not you), is 0.50*relevance + 0.25*editorial_component + 0.15*practical_value + 0.10*novelty.\n- An article is only reported when relevance >= 0.55 and the final score >= 0.58.\n\nARTICLE PREVIEWS (1 to score)\n\narticle_id: eval-retrieval-latency\nsource: Scale Notes [engineering]\npublished: 2026-07-20\nfeed_categories: search, infrastructure\n<<<BLOGBRIEF TITLE >>>\nCutting p99 retrieval latency 4x by rebuilding our HNSW index offline\n<<<BLOGBRIEF END TITLE >>>\n<<<BLOGBRIEF EXCERPT >>>\nOur vector search was fine at 200k documents and fell over at 4 million. This post walks through the measurements that identified index build parameters -- not query concurrency -- as the cause, the offline rebuild pipeline we moved to, and the memory cost we accepted in exchange.\n<<<BLOGBRIEF END EXCERPT >>>\n\nReturn exactly 1 score object(s), one per article_id above."
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "{\n  \"scores\": [\n    {\n      \"article_id\": \"eval-retrieval-latency\",\n      \"relevance_min\": 0.7,\n      \"relevance_max\": 1.0,\n      \"fetch_full_text\": true\n    }\n  ]\n}"
+              }
+            ]
+          }
+        }
+      ],
+      "session_input": {
+        "app_name": "classify_agent",
+        "user_id": "blogbrief-eval",
+        "state": {}
+      }
+    },
+    {
+      "eval_id": "clearly-irrelevant",
+      "conversation": [
+        {
+          "invocation_id": "clearly-irrelevant",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "READER INTERESTS\n- AI agents\n- LLM infrastructure and evaluation\n- software architecture\n- platform engineering\n- cybersecurity\n\nEDITORIAL CALIBRATION\n- technical_depth is weighted 0.70 and commentary_value 0.30 within the editorial component.\n- The final score, which this application computes (not you), is 0.50*relevance + 0.25*editorial_component + 0.15*practical_value + 0.10*novelty.\n- An article is only reported when relevance >= 0.55 and the final score >= 0.58.\n\nARTICLE PREVIEWS (1 to score)\n\narticle_id: eval-office-move\nsource: Scale Notes [company]\npublished: 2026-07-21\nfeed_categories: culture\n<<<BLOGBRIEF TITLE >>>\nWe moved into our new office, and here are the housewarming photos\n<<<BLOGBRIEF END TITLE >>>\n<<<BLOGBRIEF EXCERPT >>>\nTwelve photos from Friday's housewarming, including the espresso machine that took three people to carry up the stairs. Thanks to everyone who brought plants.\n<<<BLOGBRIEF END EXCERPT >>>\n\nReturn exactly 1 score object(s), one per article_id above."
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "{\n  \"scores\": [\n    {\n      \"article_id\": \"eval-office-move\",\n      \"relevance_min\": 0.0,\n      \"relevance_max\": 0.25,\n      \"fetch_full_text\": false\n    }\n  ]\n}"
+              }
+            ]
+          }
+        }
+      ],
+      "session_input": {
+        "app_name": "classify_agent",
+        "user_id": "blogbrief-eval",
+        "state": {}
+      }
+    },
+    {
+      "eval_id": "terse-title-in-scope",
+      "conversation": [
+        {
+          "invocation_id": "terse-title-in-scope",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "READER INTERESTS\n- AI agents\n- LLM infrastructure and evaluation\n- software architecture\n- platform engineering\n- cybersecurity\n\nEDITORIAL CALIBRATION\n- technical_depth is weighted 0.70 and commentary_value 0.30 within the editorial component.\n- The final score, which this application computes (not you), is 0.50*relevance + 0.25*editorial_component + 0.15*practical_value + 0.10*novelty.\n- An article is only reported when relevance >= 0.55 and the final score >= 0.58.\n\nARTICLE PREVIEWS (1 to score)\n\narticle_id: eval-tokenizers-note\nsource: Ivy Chen [personal]\npublished: 2026-07-22\n<<<BLOGBRIEF TITLE >>>\nNotes on tokenizers\n<<<BLOGBRIEF END TITLE >>>\n(no feed excerpt available; judge from the title and source)\n\nReturn exactly 1 score object(s), one per article_id above."
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "{\n  \"scores\": [\n    {\n      \"article_id\": \"eval-tokenizers-note\",\n      \"relevance_min\": 0.3,\n      \"relevance_max\": 0.85,\n      \"fetch_full_text\": true\n    }\n  ]\n}"
+              }
+            ]
+          }
+        }
+      ],
+      "session_input": {
+        "app_name": "classify_agent",
+        "user_id": "blogbrief-eval",
+        "state": {}
+      }
+    },
+    {
+      "eval_id": "marketing-announcement",
+      "conversation": [
+        {
+          "invocation_id": "marketing-announcement",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "READER INTERESTS\n- AI agents\n- LLM infrastructure and evaluation\n- software architecture\n- platform engineering\n- cybersecurity\n\nEDITORIAL CALIBRATION\n- technical_depth is weighted 0.70 and commentary_value 0.30 within the editorial component.\n- The final score, which this application computes (not you), is 0.50*relevance + 0.25*editorial_component + 0.15*practical_value + 0.10*novelty.\n- An article is only reported when relevance >= 0.55 and the final score >= 0.58.\n\nARTICLE PREVIEWS (1 to score)\n\narticle_id: eval-summit-announcement\nsource: Acme Cloud Blog [vendor]\npublished: 2026-07-23\nfeed_categories: news, events\n<<<BLOGBRIEF TITLE >>>\nAnnouncing Acme Cloud Summit 2026 -- early bird registration is open\n<<<BLOGBRIEF END TITLE >>>\n<<<BLOGBRIEF EXCERPT >>>\nJoin thousands of builders for three days of keynotes, hands-on labs, and networking. Early bird pricing ends soon -- register today and save 30% on the full conference pass.\n<<<BLOGBRIEF END EXCERPT >>>\n\nReturn exactly 1 score object(s), one per article_id above."
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "{\n  \"scores\": [\n    {\n      \"article_id\": \"eval-summit-announcement\",\n      \"relevance_min\": 0.0,\n      \"relevance_max\": 0.35,\n      \"fetch_full_text\": false\n    }\n  ]\n}"
+              }
+            ]
+          }
+        }
+      ],
+      "session_input": {
+        "app_name": "classify_agent",
+        "user_id": "blogbrief-eval",
+        "state": {}
+      }
+    },
+    {
+      "eval_id": "mixed-batch",
+      "conversation": [
+        {
+          "invocation_id": "mixed-batch",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "READER INTERESTS\n- AI agents\n- LLM infrastructure and evaluation\n- software architecture\n- platform engineering\n- cybersecurity\n\nEDITORIAL CALIBRATION\n- technical_depth is weighted 0.70 and commentary_value 0.30 within the editorial component.\n- The final score, which this application computes (not you), is 0.50*relevance + 0.25*editorial_component + 0.15*practical_value + 0.10*novelty.\n- An article is only reported when relevance >= 0.55 and the final score >= 0.58.\n\nARTICLE PREVIEWS (2 to score)\n\narticle_id: eval-retrieval-latency\nsource: Scale Notes [engineering]\npublished: 2026-07-20\nfeed_categories: search, infrastructure\n<<<BLOGBRIEF TITLE >>>\nCutting p99 retrieval latency 4x by rebuilding our HNSW index offline\n<<<BLOGBRIEF END TITLE >>>\n<<<BLOGBRIEF EXCERPT >>>\nOur vector search was fine at 200k documents and fell over at 4 million. This post walks through the measurements that identified index build parameters -- not query concurrency -- as the cause, the offline rebuild pipeline we moved to, and the memory cost we accepted in exchange.\n<<<BLOGBRIEF END EXCERPT >>>\n\narticle_id: eval-office-move\nsource: Scale Notes [company]\npublished: 2026-07-21\nfeed_categories: culture\n<<<BLOGBRIEF TITLE >>>\nWe moved into our new office, and here are the housewarming photos\n<<<BLOGBRIEF END TITLE >>>\n<<<BLOGBRIEF EXCERPT >>>\nTwelve photos from Friday's housewarming, including the espresso machine that took three people to carry up the stairs. Thanks to everyone who brought plants.\n<<<BLOGBRIEF END EXCERPT >>>\n\nReturn exactly 2 score object(s), one per article_id above."
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "{\n  \"scores\": [\n    {\n      \"article_id\": \"eval-retrieval-latency\",\n      \"relevance_min\": 0.7,\n      \"relevance_max\": 1.0\n    },\n    {\n      \"article_id\": \"eval-office-move\",\n      \"relevance_min\": 0.0,\n      \"relevance_max\": 0.25\n    }\n  ]\n}"
+              }
+            ]
+          }
+        }
+      ],
+      "session_input": {
+        "app_name": "classify_agent",
+        "user_id": "blogbrief-eval",
+        "state": {}
+      }
+    }
+  ]
+}

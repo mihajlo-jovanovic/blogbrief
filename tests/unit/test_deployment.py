@@ -1,0 +1,301 @@
+"""The deployment package, tested without touching GCP (M7).
+
+`deployment/deploy.py` is user-run only -- no agent executes it, and nothing
+here does either. What is testable is everything that happens *before* the
+first API call: what the entrypoint builds from environment variables, and what
+`stage_package` puts in the tree that becomes `/code` in the container. Both
+are ordinary Python, and both are exactly where a deploy goes wrong.
+
+`blogbrief_deployment` is importable here because `pyproject.toml` puts
+`deployment` on the pytest path; it is bundled into the container rather than
+into the wheel, so it is not reachable as `blogbrief.something`.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import deploy as deploy_module
+import pytest
+import yaml
+from blogbrief_deployment import entrypoint
+
+
+@pytest.fixture
+def deployment_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A minimal, valid configuration standing in for `config/sources.yaml`."""
+    path = tmp_path / "sources.yaml"
+    path.write_text(
+        yaml.safe_dump(
+            {
+                "version": 1,
+                "sources": [
+                    {"id": "alpha", "name": "Alpha", "url": "https://alpha.invalid/"}
+                ],
+                "interests": ["AI agents"],
+                "llm": {
+                    "provider": "google",
+                    "classification_model": "gemini-2.5-flash",
+                    "summarization_model": "gemini-2.5-pro",
+                    "synthesis_model": "gemini-2.5-pro",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("BLOGBRIEF_CONFIG", str(path))
+    monkeypatch.setenv("BLOGBRIEF_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("BLOGBRIEF_BW_BINARY", str(tmp_path / "blogwatcher"))
+    return path
+
+
+# ---------------------------------------------------------------------------
+# The entrypoint
+# ---------------------------------------------------------------------------
+
+
+def test_a_missing_state_bucket_is_a_hard_failure(
+    deployment_config: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Without a bucket every deployed run would start from nothing."""
+    monkeypatch.delenv("BLOGBRIEF_STATE_BUCKET", raising=False)
+    with pytest.raises(entrypoint.DeploymentConfigurationError):
+        entrypoint.build_deployed_config()
+
+
+def test_the_deployed_config_points_every_path_at_the_writable_directory(
+    deployment_config: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("BLOGBRIEF_STATE_BUCKET", "blogbrief-state")
+
+    config = entrypoint.build_deployed_config()
+
+    data = tmp_path / "data"
+    assert config.paths.application_database == str(data / "blogbrief.db")
+    assert config.paths.blogwatcher_database == str(data / "blogwatcher.db")
+    assert config.paths.reports_directory == str(data / "reports")
+    assert config.paths.lock_file == str(data / "blogbrief.lock")
+
+
+def test_the_deployed_config_enables_the_state_sync(
+    deployment_config: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("BLOGBRIEF_STATE_BUCKET", "gs://blogbrief-state")
+    monkeypatch.setenv("BLOGBRIEF_STATE_PREFIX", "prod")
+
+    config = entrypoint.build_deployed_config()
+
+    assert config.gcs.enabled is True
+    assert config.gcs.bucket_name == "blogbrief-state"
+    assert config.gcs.object_name("state/blogbrief.db") == "prod/state/blogbrief.db"
+
+
+def test_the_editorial_half_of_the_configuration_is_left_alone(
+    deployment_config: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only machine facts are overridden -- sources and models come from YAML."""
+    monkeypatch.setenv("BLOGBRIEF_STATE_BUCKET", "b")
+
+    config = entrypoint.build_deployed_config()
+
+    assert [source.id for source in config.sources] == ["alpha"]
+    assert config.interests == ["AI agents"]
+    assert config.llm.synthesis_model == "gemini-2.5-pro"
+
+
+def test_the_deployed_agent_has_the_full_eleven_stage_shape(
+    deployment_config: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Pull and sync at the front, push at the back -- the point of M7."""
+    monkeypatch.setenv("BLOGBRIEF_STATE_BUCKET", "blogbrief-state")
+
+    agent = entrypoint.build_deployed_root_agent()
+
+    names = [sub_agent.name for sub_agent in agent.sub_agents]
+    assert names[:3] == ["pull_state", "sync_sources", "blogwatcher_scan"]
+    assert names[-1] == "push_state"
+    assert len(names) == 11
+
+
+def test_building_the_deployed_agent_creates_the_writable_directories(
+    deployment_config: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A first deploy downloads nothing and must still have somewhere to write."""
+    monkeypatch.setenv("BLOGBRIEF_STATE_BUCKET", "b")
+
+    entrypoint.build_deployed_root_agent()
+
+    assert (tmp_path / "data").is_dir()
+    assert (tmp_path / "data" / "reports").is_dir()
+
+
+def test_the_binary_gets_its_exec_bit_restored(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """M0's finding: the exec bit does not survive the extra_packages tarball."""
+    binary = tmp_path / "blogwatcher"
+    binary.write_bytes(b"#!/bin/sh\n")
+    binary.chmod(0o644)
+    monkeypatch.setenv("BLOGBRIEF_BW_BINARY", str(binary))
+
+    resolved = entrypoint.resolve_binary()
+
+    assert resolved == str(binary)
+    assert binary.stat().st_mode & 0o111
+
+
+def test_a_missing_configuration_names_what_to_do_about_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("BLOGBRIEF_CONFIG", raising=False)
+    monkeypatch.setattr(entrypoint, "BUNDLED_CONFIG", tmp_path / "absent.yaml")
+
+    with pytest.raises(entrypoint.DeploymentConfigurationError) as excinfo:
+        entrypoint.resolve_config_source()
+
+    assert "deployment/deploy.py" in str(excinfo.value)
+
+
+def test_importing_the_entrypoint_has_no_side_effects() -> None:
+    """PEP 562: `root_agent` is built on access, so import stays free."""
+    import importlib
+
+    module = importlib.reload(entrypoint)
+    assert not hasattr(module, "_root_agent_instance")
+    with pytest.raises(AttributeError):
+        _ = module.not_a_real_attribute
+
+
+# ---------------------------------------------------------------------------
+# The staging tree deploy.py bundles
+# ---------------------------------------------------------------------------
+
+
+def test_stage_package_builds_the_tree_the_container_needs(
+    tmp_path: Path, deployment_config: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Everything `import blogbrief` and Alembic need, at the arcnames used."""
+    binary = tmp_path / "blogwatcher-linux-amd64"
+    binary.write_bytes(b"#!/bin/sh\n")
+    monkeypatch.setattr(deploy_module, "LINUX_BINARY_SRC", binary)
+
+    build_dir = deploy_module.stage_package(
+        tmp_path / "build", config_path=deployment_config
+    )
+
+    assert (build_dir / "blogbrief" / "agent.py").is_file()
+    assert (build_dir / "blogbrief_deployment" / "entrypoint.py").is_file()
+    assert (build_dir / "blogbrief_deployment" / "sources.yaml").is_file()
+    assert (build_dir / "blogbrief_deployment" / "bin" / binary.name).is_file()
+    assert (build_dir / "alembic" / "env.py").is_file()
+    assert (build_dir / "alembic.ini").is_file()
+
+
+def test_the_staged_layout_lets_alembic_find_its_migrations(
+    tmp_path: Path, deployment_config: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`db.migrations.find_alembic_config` walks up from blogbrief/db/ looking
+    for a directory holding both `alembic.ini` and `alembic/` -- which is /code
+    in the container, and the staging root here."""
+    binary = tmp_path / "blogwatcher-linux-amd64"
+    binary.write_bytes(b"#!/bin/sh\n")
+    monkeypatch.setattr(deploy_module, "LINUX_BINARY_SRC", binary)
+
+    build_dir = deploy_module.stage_package(
+        tmp_path / "build", config_path=deployment_config
+    )
+
+    for directory in (build_dir / "blogbrief" / "db").resolve().parents:
+        if (directory / "alembic.ini").is_file() and (directory / "alembic").is_dir():
+            assert directory == build_dir.resolve()
+            break
+    else:  # pragma: no cover - the assertion above is the real check
+        pytest.fail("nothing in the staged tree would satisfy find_alembic_config")
+
+
+def test_the_staged_binary_is_executable(
+    tmp_path: Path, deployment_config: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    binary = tmp_path / "blogwatcher-linux-amd64"
+    binary.write_bytes(b"#!/bin/sh\n")
+    binary.chmod(0o644)
+    monkeypatch.setattr(deploy_module, "LINUX_BINARY_SRC", binary)
+
+    build_dir = deploy_module.stage_package(
+        tmp_path / "build", config_path=deployment_config
+    )
+
+    staged = build_dir / "blogbrief_deployment" / "bin" / binary.name
+    assert staged.stat().st_mode & 0o111
+
+
+def test_staging_is_rebuilt_from_scratch(
+    tmp_path: Path, deployment_config: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A stale module left over from a previous deploy would ship silently."""
+    binary = tmp_path / "blogwatcher-linux-amd64"
+    binary.write_bytes(b"#!/bin/sh\n")
+    monkeypatch.setattr(deploy_module, "LINUX_BINARY_SRC", binary)
+    build_dir = tmp_path / "build"
+    build_dir.mkdir()
+    stale = build_dir / "blogbrief" / "deleted_last_week.py"
+    stale.parent.mkdir(parents=True)
+    stale.write_text("raise ImportError\n", encoding="utf-8")
+
+    deploy_module.stage_package(build_dir, config_path=deployment_config)
+
+    assert not stale.exists()
+
+
+def test_stage_package_refuses_to_run_without_the_linux_binary(
+    tmp_path: Path, deployment_config: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(deploy_module, "LINUX_BINARY_SRC", tmp_path / "absent")
+
+    with pytest.raises(SystemExit) as excinfo:
+        deploy_module.stage_package(tmp_path / "build", config_path=deployment_config)
+
+    assert "BlogWatcher binary" in str(excinfo.value)
+
+
+def test_the_engine_environment_requires_every_model_name(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A silent model fallback would produce a report nobody reviewed."""
+    monkeypatch.setenv("BLOGBRIEF_STATE_BUCKET", "b")
+    monkeypatch.delenv("BLOGBRIEF_SYNTHESIS_MODEL", raising=False)
+    monkeypatch.setenv("BLOGBRIEF_CLASSIFICATION_MODEL", "gemini-2.5-flash")
+    monkeypatch.setenv("BLOGBRIEF_SUMMARIZATION_MODEL", "gemini-2.5-pro")
+
+    with pytest.raises(SystemExit) as excinfo:
+        deploy_module.engine_env_vars()
+
+    assert "BLOGBRIEF_SYNTHESIS_MODEL" in str(excinfo.value)
+
+
+def test_the_engine_environment_routes_gemini_through_vertex(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Plan §2's provider decision: ADC on Vertex, no API key, no secret."""
+    monkeypatch.setenv("BLOGBRIEF_STATE_BUCKET", "gs://blogbrief-state")
+    monkeypatch.setenv("BLOGBRIEF_STATE_PREFIX", "prod")
+    for name in deploy_module.MODEL_ENV_VARS:
+        monkeypatch.setenv(name, "gemini-2.5-pro")
+
+    env_vars = deploy_module.engine_env_vars()
+
+    assert env_vars["GOOGLE_GENAI_USE_VERTEXAI"] == "true"
+    assert env_vars["BLOGBRIEF_STATE_BUCKET"] == "blogbrief-state"
+    assert env_vars["BLOGBRIEF_STATE_PREFIX"] == "prod"
+    assert "OPENAI_API_KEY" not in env_vars
+
+
+def test_the_extra_packages_list_matches_the_staged_tree() -> None:
+    """Arcnames are the paths as given, so these must be bare directory names."""
+    assert deploy_module.EXTRA_PACKAGES == [
+        "blogbrief",
+        "blogbrief_deployment",
+        "alembic",
+        "alembic.ini",
+    ]
+    assert all(not Path(name).is_absolute() for name in deploy_module.EXTRA_PACKAGES)

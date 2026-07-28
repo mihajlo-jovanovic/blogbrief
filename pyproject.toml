@@ -60,7 +60,12 @@ testpaths = ["tests"]
 # The repo root on sys.path so tests can import shared helpers from
 # `tests.conftest` (the BlogWatcher database fixtures and the
 # pinned-binary skip marker) rather than duplicating them per module.
-pythonpath = ["."]
+#
+# `deployment` is there for one reason: `blogbrief_deployment` (the Agent
+# Engine entrypoint) is bundled into the deployed container rather than into
+# the wheel, so it is not importable as `blogbrief.something` -- but it is
+# still code with a test.
+pythonpath = [".", "deployment"]
 
 [tool.mypy]
 python_version = "3.12"

@@ -2,6 +2,187 @@
 
 One entry per milestone (IMPLEMENTATION_PLAN §2 "Learning capture"). Newest first.
 
+## M7 — Deploy, harden, eval (2026-07-27, **CODE COMPLETE / DEPLOY PENDING**)
+
+> **Half of this milestone has not happened yet.** Everything below is code, offline tests, and
+> commands written down. Nothing has been deployed, no bucket exists, no scheduler job runs, and
+> no GCS object has ever been written by this code. `deployment/RUNBOOK.md` is the human's half,
+> and its closing section lists the four questions only a real deploy can answer. **Amend this
+> entry after that run** — in particular the cloudpickle question, which is the one I could not
+> de-risk from here.
+
+Suite went **801 → 883 tests** (801 was `main` after M6), all offline, no new dependencies —
+`google-cloud-storage` had been in `pyproject.toml` since M0 and was finally used. Three deployed-
+only stages (`PullStateAgent`, `SyncSourcesAgent`, `PushStateAgent`), a timeout on the last
+unbounded LLM call, a deployment package, and an ADK eval set.
+
+### The best decision: local mode is *absence*, not a runtime `if`
+
+The obvious shape for `PullStateAgent` is "check whether GCS is configured, and return early if
+not". I built it the other way: `build_root_agent` reads `deps.config.gcs.enabled` and, when it is
+false, **never constructs the objects at all**. So the local pipeline is byte-for-byte M6's eight
+stages, `google.cloud.storage` is never imported on a laptop, and no local run can be broken by a
+bug in code it does not contain. `SyncSourcesAgent` is gated the same way, on a constructor flag
+(`build_root_agent(sync_sources=False)`) rather than on configuration, because the question it
+answers is not "where does state live" but "did something already reconcile before I started".
+
+That gating is also what makes the assembly assertions worth writing:
+`tests/unit/test_agent_assembly.py` checks the *stage name list* for four configurations, which is
+a stronger and much cheaper statement than driving a `Runner` would have been.
+
+### The storage seam, and why the fake records call order
+
+`StorageClient` is a five-method protocol (`exists`/`download`/`upload`/`copy`/`delete`);
+`GcsStorageClient` imports `google.cloud.storage` inside its constructor and is built lazily on
+first use, so assembling the pipeline never looks for credentials. Same seam as
+`build_root_agent(fetcher=...)`, and it makes the test fake twenty lines.
+
+The part worth copying elsewhere: the fake records **every call in order**, not just the resulting
+bytes. Plan §4.2's atomicity claim is entirely about *when* the final object name is written —
+upload to `<name>.uploading`, server-side copy onto `<name>`, delete the temp — and a fake that
+only exposed final state could not distinguish a safe upload from an unsafe one. The test that
+matters asserts the literal three-call sequence, and its sibling asserts that a fake failing
+mid-upload leaves the *previous* object's bytes intact.
+
+Two smaller judgement calls inside push:
+
+- **A failed temp-delete does not fail the run.** The object is already in place at that point; a
+  stray `*.uploading` is tomorrow's overwrite. A failed upload or copy does raise.
+- **WAL sidecars are checkpointed, best-effort.** SQLAlchemy leaves `blogbrief.db-wal` next to the
+  database, so uploading only the `.db` would ship a file missing the day's committed writes. Each
+  upload is preceded by `PRAGMA wal_checkpoint(TRUNCATE)` on a short-lived `sqlite3` connection.
+  Best-effort because the alternative is failing a run that has already written its report — a
+  database in journal mode, or one that is locked, returns `False` and the upload proceeds. There
+  is a test that writes into a WAL, pushes, and reads the row back out of the uploaded bytes.
+
+### "Does the local CLI sync twice?" — and the bigger thing that question uncovered
+
+The stated worry was double reconciliation. It turned out to be the small half. Making
+`SyncSourcesAgent` correct meant asking what *else* `cli.py` does that a deployed run has nobody to
+do, and the answer was two more of spec 11.1's preconditions:
+
+- **Migrations (step 6).** On a first deploy `PullStateAgent` finds no object, so there is no
+  schema at all. The stage runs `upgrade_to_head` (idempotent) when `ensure_schema=True`.
+- **The `runs` row (step 7).** Every stage resolves itself through `state["run_id"]`, which locally
+  is seeded into the ADK session before the first event. Cloud Scheduler sends a bare query with no
+  state, so without this the deployed pipeline would raise on its very first stage. The agent
+  creates the row *only when session state has none* and publishes the id in its `state_delta`;
+  a CLI-driven run still produces exactly one `runs` row, and there is a test for each direction.
+
+I nearly shipped this milestone with a deployed pipeline that could not have run at all. The
+double-sync question is what made me look.
+
+Reconciliation itself moved out of `cli.py` into `ingestion/sources.py` (`build_sync_plan` /
+`apply_sync_plan` / `reconcile_sources`), so the CLI and the stage perform the identical two writes
+in spec 11.2's identical order rather than two implementations that agree today.
+
+### The synthesis timeout: three routes, and the one that is not in the docs
+
+The known gap from M6's incident entry: `llm.request_timeout_seconds` bounds classification and
+summarization because those go through `StructuredLlmClient`, but synthesis is a real `LlmAgent` —
+ADK makes the call and nothing of ours wraps the await. Checked against the installed packages
+rather than from memory, and the memory would have been wrong:
+
+1. **`Gemini(http_options=...)` does not exist in ADK 2.5.0.** `google/adk/models/google_llm.py`
+   declares `model`, `client_kwargs`, `base_url`, `speech_config`, `use_interactions_api`, and
+   `retry_options` — no `http_options`. The class docstring says so outright: "To set
+   `google.genai.Client` options ADK doesn't expose as fields directly (location, project,
+   credentials, http_options, etc.), subclass `Gemini` and override the `api_client` property."
+2. **`Gemini(client_kwargs={"http_options": ...})` works and clobbers.** `Gemini.api_client` builds
+   `HttpOptions(headers=self._tracking_headers(), retry_options=..., base_url=...)` and then does
+   `kwargs.update(self.client_kwargs)` — passing `http_options` there replaces the whole object,
+   dropping ADK's tracking headers and resolved base URL. It is also model-specific, so it would
+   not apply to a `FakeLlm` and could not be asserted structurally in an offline test.
+3. **`GenerateContentConfig.http_options` — used.** ADK copies the agent's
+   `generate_content_config` onto the outgoing `LlmRequest` and then *adds to* whatever
+   `http_options` it finds ("if not llm_request.config.http_options: ... = types.HttpOptions()",
+   then sets `.headers` and `.api_version` on it), so our value survives and the tracking headers
+   are still merged. `google-genai`'s `models.generate_content` passes `config.http_options` down
+   as the per-request options, `patch_http_options` layers them over the client's, and the result
+   becomes the httpx/aiohttp timeout. `LlmAgent.validate_generate_content_config` rejects only
+   `tools`, `system_instruction`, and `response_schema`; `http_options` is fine.
+
+**The fact worth remembering: `HttpOptions.timeout` is in milliseconds.** `google/genai/types.py`
+says "Timeout for the request in milliseconds" and `get_timeout_in_seconds` divides by 1000, while
+`llm.request_timeout_seconds` is seconds. A `120` passed straight through would have been a
+0.12-second timeout — a change that "works" locally with a `FakeLlm` and fails every live call. The
+conversion is why `_generate_config` is a documented function rather than one more constructor
+argument.
+
+### The eval set: built, but honest about what it evaluates
+
+Plan §5 asked for 3–5 golden classification cases runnable with `adk eval`. Built — five cases in
+`tests/eval/classify_agent/` — with two deviations that are the actual finding.
+
+**It cannot drive `ClassifyPreviewsAgent`.** `adk eval` runs an agent through a `Runner` and scores
+its final *response*. Our classify stage is a `BaseAgent` driver (it fans out over batches, which a
+single `LlmAgent` cannot), its final response is the sentence "N article(s) classified", and the
+scores themselves go to `article_scores` rows in SQLite. Its inputs are database rows addressed by
+`state["to_classify_ids"]`, not user content. Evaluating the stage object would evaluate that
+sentence. So the eval agent is a thin `LlmAgent` sending the *same request* — production system
+instruction, production payload built by `prompts.classify.build_prompt`, production
+`output_schema` — with the batching, telemetry, and persistence left out. An offline test asserts
+the committed payloads still match what the production prompt builder produces, so the eval cannot
+quietly drift into testing a prompt the pipeline no longer sends.
+
+**None of ADK 2.5.0's built-in metrics fit.** `tool_trajectory_avg_score` scores 1.0
+unconditionally for a stage that calls no tools — it would pass a model returning nonsense.
+`response_match_score` is ROUGE-1 over text, and against JSON most of the overlapping tokens are
+the schema's own key names, so a response with every score inverted still scores high: confidently
+wrong is worse than useless. `final_response_match_v2` and the rubric metrics are LLM-as-judge,
+which adds a second model call, a judge to calibrate, and nondeterminism, to decide whether 0.82
+lies between 0.7 and 1.0. So there is a custom metric (`blogbrief.evaluation.metrics`, loaded by
+ADK via `importlib.import_module` on a dotted path, which is why it lives in the shipped package):
+it scores the fraction of previews whose relevance lands inside its golden band, and fails an
+invocation outright when the returned `article_id`s differ from the input's — spec 11.8's output
+contract, and the failure batching actually produces.
+
+Expectations are **bands, not numbers**. A model that scores an obviously in-scope deep technical
+post 0.82 and one that scores it 0.91 are both right. Encoding a point value would have produced an
+eval that fails on model upgrades for no reason, which is how eval sets get deleted.
+
+Running it needs a live model, so it is a human command like the deploy. The offline suite checks
+that the eval set matches the generator, validates against ADK's own `EvalSet` model, and that the
+metric scores in-band, out-of-band, renamed-id, and malformed responses correctly.
+
+### Smaller things
+
+1. **`gcs.bucket` is `str | None`, deliberately unlike `llm.*_model`.** Those three tolerate an
+   unresolved `${VAR}` and fail later at the first provider call. A bucket cannot: an unresolved
+   placeholder would silently mean "local mode", and a deployed run that quietly skips its state
+   sync loses a day of dedup history without failing anything. So it is a hard configuration error,
+   and `gcs.prefix` without `gcs.bucket` is too.
+2. **`sub_agents/base.py` grew a free `stage_event` function.** The two state-sync stages are not
+   `IngestionStageAgent`s — that base's `_activate_run` reads a `runs` row out of the application
+   database, and `PullStateAgent` runs *before* that database has been downloaded — but they still
+   emit the same kind of event. The method now delegates to the function.
+3. **`import google.cloud.storage as x`, not `from google.cloud import storage`.** `google.cloud`
+   is a namespace package and mypy rejects the attribute form on it. Both are equally lazy.
+4. **Alembic has to be bundled.** `db.migrations.find_alembic_config` walks up from
+   `blogbrief/db/` looking for a directory holding both `alembic.ini` and `alembic/`, so the
+   staging tree puts them at its root — which becomes `/code` in the container. A test walks the
+   staged tree the same way `find_alembic_config` does and asserts it terminates at the root, which
+   is as close to proving it as anything local can get.
+5. **`deploy.py`'s heavy imports live inside `main()`.** `import vertexai` is slow and needs
+   nothing at import time, and moving it in is what lets `tests/unit/test_deployment.py` import the
+   module and exercise `stage_package` and `engine_env_vars` directly.
+
+### Still pending (the human's half)
+
+- Buckets, IAM, the deploy itself, one manual invocation, then a **second** one — the second is
+  what proves the pull half, because cross-run dedup only works if `PullStateAgent` found
+  yesterday's database.
+- Cloud Scheduler daily trigger, with `--max-retry-attempts=0`: exactly one run writing per day is
+  the assumption that makes GCS-synced SQLite safe, and a retry racing an in-flight run would break
+  it.
+- Plan §8's open items: multi-minute invocation limit, Agent Engine idle cost after a week, and
+  Gemini 3.x availability.
+- **The cloudpickle question.** `agent_engines.create` serializes the `AdkApp`, and every stage
+  holds an `IngestionDependencies` carrying a SQLAlchemy `sessionmaker` bound to an `Engine`.
+  Nothing local can prove that survives; if it does not, the fix is a lazy session factory (a
+  callable that builds the engine on first use) so no engine object is ever serialized. Noted in
+  the runbook so the failure is recognized rather than debugged from scratch.
+
 ## M6 — Selection, report, and assembly (2026-07-27, COMPLETE)
 
 Built spec 11.13's deterministic selector, the `RankSelectAgent` and `RenderReportAgent` stages,

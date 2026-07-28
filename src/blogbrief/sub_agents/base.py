@@ -87,20 +87,36 @@ class IngestionStageAgent(BaseAgent):
         text: str,
         state_delta: dict[str, Any],
     ) -> Event:
-        """Build this stage's single output event.
+        """Build this stage's single output event."""
+        return stage_event(self.name, ctx, text=text, state_delta=state_delta)
 
-        `EventActions.state_delta` is how the ADK `Runner` persists state
-        between sub-agents (`google/adk/runners.py` applies it through
-        `session_service.append_event` as each event is yielded), so a later
-        stage in the same `SequentialAgent` sees what this one wrote.
-        """
-        return Event(
-            invocation_id=ctx.invocation_id,
-            author=self.name,
-            branch=ctx.branch,
-            content=genai_types.Content(role="model", parts=[genai_types.Part(text=text)]),
-            actions=EventActions(state_delta=state_delta),
-        )
+
+def stage_event(
+    author: str,
+    ctx: Any,
+    *,
+    text: str,
+    state_delta: dict[str, Any],
+) -> Event:
+    """Build one stage's output event.
+
+    `EventActions.state_delta` is how the ADK `Runner` persists state between
+    sub-agents (`google/adk/runners.py` applies it through
+    `session_service.append_event` as each event is yielded), so a later stage
+    in the same `SequentialAgent` sees what this one wrote.
+
+    A free function rather than only a method, because M7's state-sync stages
+    are not `IngestionStageAgent`s -- `PullStateAgent` runs *before* the
+    application database exists, so it cannot inherit run bookkeeping that
+    reads it -- and they still have to emit the same kind of event.
+    """
+    return Event(
+        invocation_id=ctx.invocation_id,
+        author=author,
+        branch=ctx.branch,
+        content=genai_types.Content(role="model", parts=[genai_types.Part(text=text)]),
+        actions=EventActions(state_delta=state_delta),
+    )
 
 
 def utc_now() -> datetime:

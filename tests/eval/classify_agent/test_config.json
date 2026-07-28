@@ -1,0 +1,13 @@
+{
+  "criteria": {
+    "relevance_bucket_match": 0.8
+  },
+  "customMetrics": {
+    "relevance_bucket_match": {
+      "codeConfig": {
+        "name": "blogbrief.evaluation.metrics.relevance_bucket_match"
+      },
+      "description": "Fraction of previews whose returned relevance falls inside its golden band (and whose fetch_full_text vote matches, where the case takes a position). Renamed or extra article ids fail the invocation outright."
+    }
+  }
+}

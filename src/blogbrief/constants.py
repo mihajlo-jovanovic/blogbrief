@@ -231,6 +231,28 @@ MINIMUM_CONNECTIVE_WORDS = 80
 # screen; the exact value only affects one rendered line.
 READING_WORDS_PER_MINUTE = 200
 
+# ---------------------------------------------------------------------------
+# Deployed state durability (plan §4.2, M7)
+# ---------------------------------------------------------------------------
+
+# Object names, relative to `gcs.prefix`, that `PullStateAgent` downloads and
+# `PushStateAgent` uploads. Deliberately *not* derived from `paths.*`: the
+# local filenames are a developer's business, while these are the contract
+# between one scheduled run and the next, and renaming a local path must not
+# silently strand yesterday's state in the bucket.
+GCS_APPLICATION_DATABASE_OBJECT = "state/blogbrief.db"
+GCS_BLOGWATCHER_DATABASE_OBJECT = "state/blogwatcher.db"
+
+# Where the rendered Markdown report is uploaded, as `<prefix>/reports/<name>`.
+# Reports accumulate (one per date); the two databases are overwritten.
+GCS_REPORTS_PREFIX = "reports"
+
+# Suffix of the temporary object every upload lands on before being copied
+# over its final name (plan §4.2: "upload to temp object, then copy over").
+# A crash mid-upload therefore leaves a half-written `*.uploading` object and
+# an intact previous state object, which is the whole point.
+GCS_TEMP_OBJECT_SUFFIX = ".uploading"
+
 # BlogWatcher integration (spec section 8)
 BLOGWATCHER_DB_ENV_VAR = "BLOGWATCHER_DB"
 

@@ -72,6 +72,18 @@ BRIEF = "brief"
 # current run".
 SCAN_STARTED_AT = "scan_started_at"
 
+# Written by M7's `SyncSourcesAgent` (spec 11.2): a flat count summary of the
+# source reconciliation the deployed pipeline has to do for itself, because it
+# has no CLI in front of it. Absent locally, where `blogbrief run` syncs before
+# the pipeline starts.
+SOURCE_SYNC = "source_sync"
+
+# Written by M7's `PullStateAgent` / `PushStateAgent` (plan §4.2): flat count
+# summaries of the GCS exchange. Both keys are absent in local mode, where the
+# stages are never constructed.
+STATE_PULL = "state_pull"
+STATE_PUSH = "state_push"
+
 # Optional per-invocation overrides of `blogbrief run`'s flags (spec 14.3).
 # Present so one assembled `root_agent` can serve differently-flagged runs.
 FORCE = "force"

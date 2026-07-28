@@ -151,6 +151,49 @@ class Network(BaseModel):
     allowed_schemes: list[str] = Field(default_factory=lambda: ["https", "http"])
 
 
+class GCS(BaseModel):
+    """Where a *deployed* run keeps its state between invocations (plan §4.2).
+
+    The whole section is optional and absent by default, which is what "local
+    mode" means: with no `bucket`, `agent.build_root_agent` does not even
+    construct the two sync stages, so nothing about a local `blogbrief run`
+    changes and `google-cloud-storage` is never imported.
+
+    `bucket` is typed `str | None` rather than allowing an
+    `UnresolvedPlaceholder` the way the three `llm.*_model` fields do, and the
+    difference is deliberate. An unresolved model name fails loudly at the
+    first provider call; an unresolved *bucket* would silently mean "local
+    mode", and a deployed run that quietly skips its state sync loses a day of
+    dedup history without failing. So `bucket: ${VAR}` with `VAR` unset is a
+    configuration error here, not a disabled feature.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    bucket: str | None = None
+    """Bucket name, with or without a `gs://` scheme (both are accepted)."""
+
+    prefix: str = ""
+    """Optional key prefix, so one bucket can hold several deployments."""
+
+    @property
+    def enabled(self) -> bool:
+        return bool(self.bucket)
+
+    @property
+    def bucket_name(self) -> str:
+        """The bare bucket name, `gs://` stripped and no trailing slash."""
+        if not self.bucket:
+            return ""
+        return self.bucket.removeprefix("gs://").strip("/")
+
+    def object_name(self, relative_name: str) -> str:
+        """Join `prefix` and an object name into a full GCS key."""
+        prefix = self.prefix.strip("/")
+        name = relative_name.strip("/")
+        return f"{prefix}/{name}" if prefix else name
+
+
 class Config(BaseModel):
     """Top-level BlogBrief configuration (spec section 7.2)."""
 
@@ -164,6 +207,7 @@ class Config(BaseModel):
     llm: LLMConfig = Field(default_factory=LLMConfig)
     paths: Paths = Field(default_factory=Paths)
     network: Network = Field(default_factory=Network)
+    gcs: GCS = Field(default_factory=GCS)
 
 
 def resolve_config_path(cli_path: str | None) -> Path:
@@ -358,6 +402,21 @@ def _validate_network(network: Network, errors: list[str]) -> None:
             errors.append(f"network.allowed_schemes contains unsupported scheme {scheme!r}")
 
 
+def _validate_gcs(gcs: GCS, errors: list[str]) -> None:
+    """Validate the optional state-sync section (plan §4.2).
+
+    Only shape, not existence: whether the bucket is real, reachable, and
+    writable is a question for the deploy, and `validate` makes no network
+    call (spec 14.1).
+    """
+    if gcs.bucket is not None and not gcs.bucket_name:
+        errors.append("gcs.bucket must not be empty when the gcs section is present")
+    if gcs.prefix.startswith("/"):
+        errors.append(f"gcs.prefix must not start with '/', got {gcs.prefix!r}")
+    if gcs.prefix and not gcs.enabled:
+        errors.append("gcs.prefix is set but gcs.bucket is not; the prefix would be ignored")
+
+
 def get_unresolved_llm_placeholders(config: Config) -> list[str]:
     """Return the names of LLM model fields still holding an unresolved
     environment-variable placeholder. Used by `run` (a later milestone) to
@@ -396,6 +455,7 @@ def validate_config(config: Config) -> list[str]:
     _validate_llm(config.llm, errors)
     _validate_paths(config, errors)
     _validate_network(config.network, errors)
+    _validate_gcs(config.gcs, errors)
 
     return errors
 

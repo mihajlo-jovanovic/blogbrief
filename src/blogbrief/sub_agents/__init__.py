@@ -20,6 +20,10 @@ and is therefore a real `LlmAgent`, built by `build_synthesize_agent`.
 Milestone 6 added the two deterministic tail stages -- selection (spec
 11.12-11.13) and rendering (spec 11.15) -- and `blogbrief.agent.build_root_agent`
 assembles all eight into plan §3's `SequentialAgent`.
+
+Milestone 7 added the three stages that exist only in a *deployed* run:
+`PullStateAgent`/`PushStateAgent` (plan §4.2's GCS-synced SQLite) and
+`SyncSourcesAgent` (spec 11.2, which locally runs from the CLI instead).
 """
 
 from __future__ import annotations
@@ -30,7 +34,9 @@ from blogbrief.sub_agents.classify import ClassifyPreviewsAgent
 from blogbrief.sub_agents.fetch_extract import FetchExtractAgent
 from blogbrief.sub_agents.rank_select import RankSelectAgent
 from blogbrief.sub_agents.render_report import RenderReportAgent
+from blogbrief.sub_agents.state_sync import PullStateAgent, PushStateAgent
 from blogbrief.sub_agents.summarize import SummarizeArticlesAgent
+from blogbrief.sub_agents.sync_sources import SyncSourcesAgent
 from blogbrief.sub_agents.synthesize import build_synthesize_agent
 
 __all__ = [
@@ -38,8 +44,11 @@ __all__ = [
     "CandidateDiscoveryAgent",
     "ClassifyPreviewsAgent",
     "FetchExtractAgent",
+    "PullStateAgent",
+    "PushStateAgent",
     "RankSelectAgent",
     "RenderReportAgent",
     "SummarizeArticlesAgent",
+    "SyncSourcesAgent",
     "build_synthesize_agent",
 ]

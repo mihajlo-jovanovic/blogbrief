@@ -109,3 +109,24 @@ network:
   allowed_schemes:
     - https
     - http
+
+# Where a *deployed* run keeps its state between invocations (plan §4.2).
+# Leave this section out entirely for local use -- that is what "local mode"
+# is. With no `bucket`, the pipeline does not even construct its PullState /
+# PushState stages, so nothing is downloaded, nothing is uploaded, and
+# google-cloud-storage is never imported.
+#
+# When it is set, a run starts by downloading state/blogbrief.db and
+# state/blogwatcher.db from the bucket, and ends by uploading both plus the
+# rendered report to reports/YYYY-MM-DD.md. Uploads go to a temporary object
+# and are then copied over the final name, so a crash mid-upload leaves the
+# previous day's state intact.
+#
+# `bucket` accepts a bare name or a gs:// URI. Unlike the llm.*_model fields,
+# an unresolved ${VAR} here is a hard configuration error rather than a
+# warning: silently falling back to "no sync" in a deployed run would lose a
+# day of cross-run dedup history without failing anything.
+#
+# gcs:
+#   bucket: ${BLOGBRIEF_STATE_BUCKET}
+#   prefix: blogbrief      # optional; lets one bucket hold several deployments

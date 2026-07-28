@@ -256,6 +256,17 @@ class ReportGenerationError(BlogBriefError):
     error_code = "REPORT_GENERATION_FAILED"
 
 
+class StateSyncError(BlogBriefError):
+    """A deployed run could not exchange its state with GCS (plan §4.2).
+
+    Only ever raised by the two M7 sync stages, which do not exist at all in
+    local mode. A *missing* state object is not this error -- that is the
+    normal first-deploy condition, logged and continued past.
+    """
+
+    error_code = "STATE_SYNC_FAILED"
+
+
 # ---------------------------------------------------------------------------
 # LLM provider error categories (spec section 13.3).
 #

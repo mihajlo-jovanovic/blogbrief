@@ -209,3 +209,83 @@ def test_load_config_extra_field_rejected(tmp_path: Path) -> None:
 def test_validate_config_returns_empty_list_when_valid(tmp_path: Path) -> None:
     config = load_config(_write(tmp_path, _VALID_YAML))
     assert validate_config(config) == []
+
+
+# ---------------------------------------------------------------------------
+# The optional `gcs` section (plan §4.2, M7)
+# ---------------------------------------------------------------------------
+
+
+def test_gcs_is_absent_by_default_which_is_what_local_mode_means(tmp_path: Path) -> None:
+    config = load_config(_write(tmp_path, _VALID_YAML))
+    assert config.gcs.enabled is False
+    assert config.gcs.bucket is None
+
+
+def test_a_configured_bucket_enables_the_section(tmp_path: Path) -> None:
+    text = _VALID_YAML + "\ngcs:\n  bucket: blogbrief-state\n"
+    config = load_config(_write(tmp_path, text))
+    assert config.gcs.enabled is True
+    assert config.gcs.bucket_name == "blogbrief-state"
+
+
+def test_a_gs_uri_bucket_is_accepted_and_normalized(tmp_path: Path) -> None:
+    """Both spellings appear in runbooks; neither should be a footgun."""
+    text = _VALID_YAML + "\ngcs:\n  bucket: gs://blogbrief-state/\n"
+    config = load_config(_write(tmp_path, text))
+    assert config.gcs.bucket_name == "blogbrief-state"
+
+
+def test_object_names_are_prefixed_when_a_prefix_is_configured(tmp_path: Path) -> None:
+    text = _VALID_YAML + "\ngcs:\n  bucket: b\n  prefix: deploy-a\n"
+    config = load_config(_write(tmp_path, text))
+    assert config.gcs.object_name("state/blogbrief.db") == "deploy-a/state/blogbrief.db"
+
+
+def test_object_names_are_unprefixed_by_default(tmp_path: Path) -> None:
+    text = _VALID_YAML + "\ngcs:\n  bucket: b\n"
+    config = load_config(_write(tmp_path, text))
+    assert config.gcs.object_name("state/blogbrief.db") == "state/blogbrief.db"
+
+
+def test_an_empty_bucket_string_is_a_validation_error(tmp_path: Path) -> None:
+    text = _VALID_YAML + "\ngcs:\n  bucket: ''\n"
+    with pytest.raises(ConfigValidationError) as excinfo:
+        load_config(_write(tmp_path, text))
+    assert any("gcs.bucket must not be empty" in error for error in excinfo.value.errors)
+
+
+def test_a_prefix_without_a_bucket_is_a_validation_error(tmp_path: Path) -> None:
+    """Silently ignoring it would leave someone convinced their state was synced."""
+    text = _VALID_YAML + "\ngcs:\n  prefix: deploy-a\n"
+    with pytest.raises(ConfigValidationError) as excinfo:
+        load_config(_write(tmp_path, text))
+    assert any("gcs.prefix is set but gcs.bucket is not" in e for e in excinfo.value.errors)
+
+
+def test_a_leading_slash_in_the_prefix_is_a_validation_error(tmp_path: Path) -> None:
+    text = _VALID_YAML + "\ngcs:\n  bucket: b\n  prefix: /deploy-a\n"
+    with pytest.raises(ConfigValidationError) as excinfo:
+        load_config(_write(tmp_path, text))
+    assert any("gcs.prefix must not start with" in error for error in excinfo.value.errors)
+
+
+def test_an_unresolved_bucket_placeholder_fails_rather_than_disabling_the_sync(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Unlike llm.*_model, this one cannot degrade to a warning: a deployed run
+    that quietly skipped its state sync would lose a day of dedup history."""
+    monkeypatch.delenv("BLOGBRIEF_STATE_BUCKET", raising=False)
+    text = _VALID_YAML + "\ngcs:\n  bucket: ${BLOGBRIEF_STATE_BUCKET}\n"
+    with pytest.raises(ConfigValidationError) as excinfo:
+        load_config(_write(tmp_path, text))
+    assert any("gcs.bucket" in error for error in excinfo.value.errors)
+
+
+def test_a_resolved_bucket_placeholder_works(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("BLOGBRIEF_STATE_BUCKET", "from-the-environment")
+    text = _VALID_YAML + "\ngcs:\n  bucket: ${BLOGBRIEF_STATE_BUCKET}\n"
+    config = load_config(_write(tmp_path, text))
+    assert config.gcs.bucket_name == "from-the-environment"
