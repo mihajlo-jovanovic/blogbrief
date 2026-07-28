@@ -2,14 +2,62 @@
 
 One entry per milestone (IMPLEMENTATION_PLAN §2 "Learning capture"). Newest first.
 
-## M7 — Deploy, harden, eval (2026-07-27, **CODE COMPLETE / DEPLOY PENDING**)
+## M7 — Deploy, harden, eval (2026-07-27/28, **COMPLETE — DEPLOYED AND SCHEDULED**)
 
-> **Half of this milestone has not happened yet.** Everything below is code, offline tests, and
-> commands written down. Nothing has been deployed, no bucket exists, no scheduler job runs, and
-> no GCS object has ever been written by this code. `deployment/RUNBOOK.md` is the human's half,
-> and its closing section lists the four questions only a real deploy can answer. **Amend this
-> entry after that run** — in particular the cloudpickle question, which is the one I could not
-> de-risk from here.
+> Deployed to Agent Engine 2026-07-28 (engine created, two verification runs, Cloud Scheduler
+> firing daily at 06:00 UTC with the OAuth path proven by a manual `jobs run`). The deploy took
+> three attempts; the two failures and what they generalize to are in "The deploy shakedown"
+> below. Still open after deploy: the idle-cost billing check (§8 of the plan) and the optional
+> live eval-set run.
+
+### The deploy shakedown (2026-07-28): one lesson, applied twice
+
+Both deploy failures were the same mistake wearing different clothes: **nothing you do at
+packaging time reaches the container except what survives pickling.** The entrypoint module was
+designed to do machine-specific resolution at container start — but the container never imports
+the entrypoint; it *unpickles* an agent that was built on the laptop. Everything the entrypoint
+resolved (binary path, exec-bit chmod) was therefore resolved on the wrong machine and frozen
+into the bundle.
+
+1. **`agent_engines.create` died in `clone()`'s `copy.deepcopy`** — before upload, before any
+   cloud resource: `TypeError: cannot pickle 'module' object`, from the `sessionmaker` bound to
+   an `Engine` inside every stage's `IngestionDependencies`. Exactly the flagged risk, one layer
+   earlier than predicted (deepcopy, not cloudpickle). Fix: the written-down fallback,
+   `LazySessionFactory` — the *path* travels, the engine is built in the process that uses it.
+   Copies and pickles deliberately carry only the path. The CLI still passes its own engine and
+   is untouched.
+2. **The first successful create then failed at the scan stage in the container**: the pickled
+   config held `/Users/mihajlo/.../blogwatcher-linux-amd64`. (The state paths survived only by
+   luck — they resolve under `/tmp`, which exists everywhere.) Fix at the one resolution point
+   that provably runs in the container: `BlogWatcherClient._resolve_binary` honors a
+   `BLOGBRIEF_BW_BINARY` env override at first use and restores the tar-stripped exec bit
+   itself; `deploy.py` ships that env var pointing into `/code` (the extraction root, read out
+   of the failure's own traceback). A set-but-wrong override fails loudly rather than falling
+   back to a laptop path.
+
+Diagnosis-to-fix loop for both: reproduce locally (`copy.deepcopy` + `cloudpickle.dumps` of the
+entrypoint's agent — now a regression test that walks the deploy's exact serialization
+sequence), fix, 911-test suite green, redeploy. Delete the dead engine before re-creating, or it
+idles at cost.
+
+### What the two verification runs proved (2026-07-28, both PASS)
+
+- **Run 1** (~91s, eleven stages): pulled the seeded DBs, exec'd the bundled binary (768
+  articles scanned in 2.0s), 6 new candidates → 3 summarized, selected **12 articles from 69
+  candidates filling 1400/1400 words** — the densified format's first full-size outing — and
+  pushed both DBs + report, no stray `*.uploading` objects.
+- **Run 2** (~50s): pulled the state run 1 pushed (`already_known` went 123 → 129, exactly the
+  6 run 1 inserted), discovered nothing, made **zero classify/summarize calls** — the only
+  model spend on a quiet day is one synthesis call (~$0.03) — and re-selected the identical 12
+  articles for the same-day rebuild. Cross-run dedup through GCS, the same-day re-selection
+  semantics, and the atomic push all held in production.
+- Synthesis regrouped the same 12 articles differently across the two runs (4 sections vs 3 +
+  one worth-noting): section composition is nondeterministic even at fixed selection. Content
+  identical; worth knowing before diffing two same-day reports.
+- Incremental runs are ~1–2 minutes end to end, nowhere near any invocation limit; plan §8's
+  multi-minute question is answered for the steady state (a cold-cache bootstrap run in the
+  cloud remains untested — seeding the state bucket from the laptop avoided it, which also
+  carried the dedup history over).
 
 Suite went **801 → 883 tests** (801 was `main` after M6), all offline, no new dependencies —
 `google-cloud-storage` had been in `pyproject.toml` since M0 and was finally used. Three deployed-
@@ -187,21 +235,18 @@ abort-everything guard needs a *systemic* signal, not a vacuous universal quanti
 failed" is weak evidence when N is 2 and strong only when the failures share a cause the stage
 can actually observe.
 
-### Still pending (the human's half)
+### Still pending after the deploy
 
-- Buckets, IAM, the deploy itself, one manual invocation, then a **second** one — the second is
-  what proves the pull half, because cross-run dedup only works if `PullStateAgent` found
-  yesterday's database.
-- Cloud Scheduler daily trigger, with `--max-retry-attempts=0`: exactly one run writing per day is
-  the assumption that makes GCS-synced SQLite safe, and a retry racing an in-flight run would break
-  it.
-- Plan §8's open items: multi-minute invocation limit, Agent Engine idle cost after a week, and
-  Gemini 3.x availability.
-- **The cloudpickle question.** `agent_engines.create` serializes the `AdkApp`, and every stage
-  holds an `IngestionDependencies` carrying a SQLAlchemy `sessionmaker` bound to an `Engine`.
-  Nothing local can prove that survives; if it does not, the fix is a lazy session factory (a
-  callable that builds the engine on first use) so no engine object is ever serialized. Noted in
-  the runbook so the failure is recognized rather than debugged from scratch.
+The deploy itself, both verification runs, and the scheduler are done (see "The deploy
+shakedown" and "What the two verification runs proved" above; the cloudpickle question that
+used to live here is answered — it failed, and the lazy-session-factory fallback is now the
+implementation). Remaining:
+
+- **Agent Engine idle cost**: check Billing 24–48h after the deploy (Vertex AI SKUs,
+  "Reasoning Engine"), and again after the first scheduled week. The one cost unknown left.
+- The first unattended 06:00 UTC scheduled run, and its report in the bucket the next morning.
+- The live eval-set run (runbook §8, optional, makes real model calls).
+- Gemini 3.x availability (plan §8, periodic re-check).
 
 ## M6 — Selection, report, and assembly (2026-07-27, COMPLETE)
 

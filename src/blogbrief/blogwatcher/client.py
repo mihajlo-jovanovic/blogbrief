@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import stat
 import subprocess
 import time
 from collections.abc import Sequence
@@ -29,6 +30,25 @@ from blogbrief.errors import BlogWatcherError, BlogWatcherProcessError
 from blogbrief.logging_config import get_logger, redact_secrets
 
 _logger = get_logger("blogwatcher.client")
+
+
+def _ensure_executable(path: Path) -> bool:
+    """True if `path` is an executable file, restoring the exec bit if it can.
+
+    The `extra_packages` tarball does not reliably preserve the exec bit (M0's
+    finding), and the entrypoint's chmod-at-import never runs when the agent
+    arrives by unpickling instead of import -- so the restore has to live
+    here, at the moment of use.
+    """
+    if not path.is_file():
+        return False
+    if not os.access(path, os.X_OK):
+        try:
+            mode = path.stat().st_mode
+            path.chmod(mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        except OSError:
+            return False
+    return os.access(path, os.X_OK)
 
 
 def _bounded_tail(text: str, limit: int = constants.MAX_CAPTURED_OUTPUT_CHARS) -> str:
@@ -104,11 +124,25 @@ class BlogWatcherClient:
         return self._resolved_binary
 
     def _resolve_binary(self) -> str:
+        # The env override outranks the configured path: the deployed agent is
+        # pickled on the packaging machine, so paths.blogwatcher_binary can be
+        # a laptop path by the time the container runs it. Only the deploy
+        # knows where the bundle landed, and this is how it says so.
+        override = os.environ.get(constants.BLOGWATCHER_BINARY_ENV_VAR, "").strip()
+        if override:
+            candidate = Path(override).expanduser()
+            if _ensure_executable(candidate):
+                return str(candidate.resolve())
+            raise BlogWatcherError(
+                f"BlogWatcher binary {override!r} (from "
+                f"{constants.BLOGWATCHER_BINARY_ENV_VAR}) is not an executable file"
+            )
+
         configured = Path(self._configured_binary).expanduser()
         # A bare name like `blogwatcher` goes through PATH; anything with a
         # separator is treated as an explicit filesystem location.
         if configured.parent != Path("."):
-            if configured.is_file() and os.access(configured, os.X_OK):
+            if _ensure_executable(configured):
                 return str(configured.resolve())
             raise BlogWatcherError(
                 f"BlogWatcher binary {self._configured_binary!r} is not an executable file "

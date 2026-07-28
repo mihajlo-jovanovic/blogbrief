@@ -8,11 +8,13 @@ are deterministic and never touch the network.
 from __future__ import annotations
 
 import json
+import os
 from collections.abc import Callable
 from pathlib import Path
 
 import pytest
 
+from blogbrief import constants
 from blogbrief.blogwatcher.client import (
     BlogWatcherClient,
     BlogWatcherIngestion,
@@ -210,6 +212,54 @@ def test_missing_explicit_binary_path_raises(tmp_path: Path) -> None:
         client.add("Alpha", "https://alpha.example/")
 
     assert "is not an executable file" in excinfo.value.message
+
+
+def test_the_env_override_outranks_a_dead_configured_path(
+    fake_binary_factory: Callable[..., Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The deployed agent is pickled with the packaging machine's binary path;
+    the container supplies its real location through the env override."""
+    real = fake_binary_factory(_ECHO_ARGV)
+    monkeypatch.setenv(constants.BLOGWATCHER_BINARY_ENV_VAR, str(real))
+
+    client = _client(tmp_path / "laptop" / "blogwatcher-linux-amd64", tmp_path)
+
+    assert client.binary_path == str(real.resolve())
+
+
+def test_the_env_override_restores_a_stripped_exec_bit(
+    fake_binary_factory: Callable[..., Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """extra_packages tarballs drop the exec bit (M0), and the entrypoint's
+    chmod-at-import never runs for an unpickled agent -- the client restores
+    it at the moment of use."""
+    real = fake_binary_factory(_ECHO_ARGV)
+    real.chmod(0o644)
+    monkeypatch.setenv(constants.BLOGWATCHER_BINARY_ENV_VAR, str(real))
+
+    client = _client(tmp_path / "laptop" / "blogwatcher-linux-amd64", tmp_path)
+
+    assert client.binary_path == str(real.resolve())
+    assert os.access(real, os.X_OK)
+
+
+def test_a_dead_env_override_fails_loudly_rather_than_falling_through(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A set-but-wrong override is a deploy bug; silently using the configured
+    path would mask it (and on a container that path is a laptop's)."""
+    monkeypatch.setenv(constants.BLOGWATCHER_BINARY_ENV_VAR, str(tmp_path / "gone"))
+
+    client = _client(tmp_path / "also-gone", tmp_path)
+
+    with pytest.raises(BlogWatcherError) as excinfo:
+        client.add("Alpha", "https://alpha.example/")
+
+    assert "BLOGBRIEF_BW_BINARY" in excinfo.value.message
 
 
 def test_binary_resolution_is_lazy() -> None:

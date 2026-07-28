@@ -92,6 +92,12 @@ REQUIREMENTS = [
 #: `extra_packages`, relative to `BUILD_DIR` (this script chdirs there first).
 EXTRA_PACKAGES = ["blogbrief", "blogbrief_deployment", "alembic", "alembic.ini"]
 
+#: Where Agent Engine extracts the extra_packages tarball inside the
+#: container, observed in the first deploy's traceback (/code/blogbrief/...).
+CONTAINER_CODE_ROOT = "/code"
+#: The binary's arcname inside the tarball == its path relative to BUILD_DIR.
+BUNDLED_BINARY_ARCNAME = "blogbrief_deployment/bin/blogwatcher-linux-amd64"
+
 _IGNORED = shutil.ignore_patterns("__pycache__", "*.pyc", ".DS_Store")
 
 
@@ -161,6 +167,12 @@ def engine_env_vars() -> dict[str, str]:
         "BLOGBRIEF_STATE_BUCKET": _require_env(STATE_BUCKET_ENV_VAR).removeprefix("gs://"),
         # Route google-genai through Vertex (ADC), not the API-key Gemini API.
         "GOOGLE_GENAI_USE_VERTEXAI": "true",
+        # The pickled agent carries whatever binary path the *packaging*
+        # machine resolved -- a laptop path. The client re-resolves through
+        # this override at first use (first deploy failed here, 2026-07-28).
+        # /code is where Agent Engine extracts extra_packages, observed in
+        # that failure's own traceback (/code/blogbrief/..., /code/.venv/...).
+        "BLOGBRIEF_BW_BINARY": f"{CONTAINER_CODE_ROOT}/{BUNDLED_BINARY_ARCNAME}",
     }
     prefix = os.environ.get(STATE_PREFIX_ENV_VAR, "").strip()
     if prefix:

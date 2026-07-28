@@ -117,6 +117,29 @@ def test_the_deployed_agent_has_the_full_eleven_stage_shape(
     assert len(names) == 11
 
 
+def test_the_deployed_agent_survives_deepcopy_and_cloudpickle(
+    deployment_config: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`agent_engines.create` deep-copies the agent tree (`clone()`) and then
+    cloudpickles it. The first real deploy (2026-07-27) died in the deepcopy:
+    a `sessionmaker` bound to an `Engine` cannot be copied. The deployed path
+    now ships a `LazySessionFactory` carrying only the database path, and this
+    test walks the exact serialization sequence the deploy performs."""
+    import copy
+
+    import cloudpickle
+
+    monkeypatch.setenv("BLOGBRIEF_STATE_BUCKET", "blogbrief-state")
+
+    agent = entrypoint.build_deployed_root_agent()
+
+    clone = copy.deepcopy(agent)
+    restored = cloudpickle.loads(cloudpickle.dumps(clone))
+    assert [sub.name for sub in restored.sub_agents] == [
+        sub.name for sub in agent.sub_agents
+    ]
+
+
 def test_building_the_deployed_agent_creates_the_writable_directories(
     deployment_config: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -288,6 +311,12 @@ def test_the_engine_environment_routes_gemini_through_vertex(
     assert env_vars["BLOGBRIEF_STATE_BUCKET"] == "blogbrief-state"
     assert env_vars["BLOGBRIEF_STATE_PREFIX"] == "prod"
     assert "OPENAI_API_KEY" not in env_vars
+    # The pickled agent carries the packaging machine's binary path; this
+    # override is how the container finds its own copy (first-deploy failure,
+    # 2026-07-28). It must point inside the extracted extra_packages tree.
+    assert env_vars["BLOGBRIEF_BW_BINARY"] == (
+        "/code/blogbrief_deployment/bin/blogwatcher-linux-amd64"
+    )
 
 
 def test_the_extra_packages_list_matches_the_staged_tree() -> None:

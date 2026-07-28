@@ -39,6 +39,7 @@ import stat
 from pathlib import Path
 from typing import Any
 
+from blogbrief import constants
 from blogbrief.agent import build_root_agent_from_config
 from blogbrief.config import GCS, Config, load_config, resolve_config_path
 
@@ -53,7 +54,10 @@ BUNDLED_BINARY = PACKAGE_DIR / "bin" / "blogwatcher-linux-amd64"
 STATE_BUCKET_ENV_VAR = "BLOGBRIEF_STATE_BUCKET"
 STATE_PREFIX_ENV_VAR = "BLOGBRIEF_STATE_PREFIX"
 DATA_DIR_ENV_VAR = "BLOGBRIEF_DATA_DIR"
-BINARY_ENV_VAR = "BLOGBRIEF_BW_BINARY"
+# Shared with BlogWatcherClient._resolve_binary, which re-resolves through
+# this override at use time -- the pickled agent's configured path is
+# whatever the packaging machine had (see constants.BLOGWATCHER_BINARY_ENV_VAR).
+BINARY_ENV_VAR = constants.BLOGWATCHER_BINARY_ENV_VAR
 
 DEFAULT_DATA_DIR = "/tmp/blogbrief"  # noqa: S108 - the one writable path there is
 

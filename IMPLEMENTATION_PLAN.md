@@ -260,9 +260,11 @@ Each milestone leaves `main` runnable and tested, and **ends with a `LEARNINGS.m
 - **M6 — Selection + report + assembly.** `scoring/` formula + deterministic selector (pure unit
   tests), `RenderReportAgent` (Jinja2, atomic, golden test), assemble `root_agent`, end-to-end
   smoke ×2 with `FakeLlm` (second run: zero duplicates).
-- **M7 — Deploy + harden + eval.** `PullState`/`PushState` GCS agents, Agent Engine deploy from
-  `deployment/`, Cloud Scheduler daily trigger, report-to-GCS, ADK eval set for the classify
-  stage, acceptance criteria pass, final `LEARNINGS.md` writeup. (Secret Manager plumbing no
+- **M7 — Deploy + harden + eval. COMPLETE 2026-07-28.** `PullState`/`PushState` GCS agents,
+  Agent Engine deploy from `deployment/`, Cloud Scheduler daily trigger (06:00 UTC), report-to-
+  GCS, ADK eval set for the classify stage, `LEARNINGS.md` writeup. Deployed after a two-failure
+  shakedown (pickled-agent lessons — see the M7 LEARNINGS entry); two verification runs proved
+  the pull→pipeline→push cycle and cross-run dedup in production. (Secret Manager plumbing no
   longer needed for the model after the Gemini decision.)
 
 **First vertical slice** (spec §25): 5–10 sources, `FakeLlm`, local HTTP fixtures, the
@@ -276,15 +278,19 @@ before any Agent Engine deploy. M0 de-risks GCP in parallel; the two join at M7.
 M0 completed 2026-07-25 — all four §4 frictions GO (see `LEARNINGS.md` for verdicts and the
 deploy/streaming gotchas). Still open:
 
-- Actual Agent Engine request-timeout behavior for a **multi-minute** run (M0 only proved a ~6s
-  invocation streams cleanly) — test with a deliberate long-running stage in M3+.
+- ~~Actual Agent Engine request-timeout behavior for a **multi-minute** run~~ — answered for
+  the steady state 2026-07-28: incremental deployed runs are ~1–2 minutes and stream cleanly.
+  A cloud cold-bootstrap-scale run (~12 min locally) remains untested; state-bucket seeding
+  makes it a non-path.
 - Gemini 3.x access for this project (404 in all endpoints as of 2026-07-25; re-checked
   2026-07-27 via `countTokens` probes — five 3.x ID spellings, `us-central1` + `global`, all 404,
   no 403s so not an allowlist gate; running `gemini-2.5-pro` until the frontier tier unlocks —
   check Model Garden periodically).
-- Cloud Scheduler daily trigger (M7) and Agent Engine idle-cost verification in Billing after
-  the first scheduled week.
-- Sweep spike engines + staging bucket after M0 teardown.
+- ~~Cloud Scheduler daily trigger (M7)~~ — live 2026-07-28, 06:00 UTC daily. **Agent Engine
+  idle-cost verification in Billing** still open: check 24–48h after deploy and after the first
+  scheduled week.
+- Sweep spike engines + staging bucket after M0 teardown. The failed first M7 engine was
+  deleted before the redeploy; `agent_engines.list()` (runbook §9) is the orphan check.
 
 ### Product feedback from first real reports (2026-07-27) — DELIVERED
 

@@ -11,6 +11,14 @@ from __future__ import annotations
 SUPPORTED_CONFIG_VERSIONS: tuple[int, ...] = (1,)
 DEFAULT_CONFIG_PATH = "./config/sources.yaml"
 CONFIG_PATH_ENV_VAR = "BLOGBRIEF_CONFIG"
+# Runtime override for paths.blogwatcher_binary, resolved by
+# BlogWatcherClient at first use. Exists because the deployed agent is
+# *pickled* on the packaging machine: whatever binary path the config held
+# then is frozen into the bundle, and only the container knows where the
+# extra_packages tarball actually landed (observed: /code). The first M7
+# deploy failed on exactly this -- a laptop-absolute path shipped to the
+# container (2026-07-28).
+BLOGWATCHER_BINARY_ENV_VAR = "BLOGBRIEF_BW_BINARY"
 
 # Alembic (alembic/env.py): overrides paths.application_database with a raw
 # filesystem path, e.g. for running migrations against a scratch database in
