@@ -173,12 +173,12 @@ gcloud projects add-iam-policy-binding "${PROJECT}" \
 gcloud scheduler jobs create http blogbrief-daily \
   --project="${PROJECT}" \
   --location="${LOCATION}" \
-  --schedule="0 6 * * *" \
+  --schedule="0 10 * * *" \
   --time-zone="Etc/UTC" \
-  --uri="https://${LOCATION}-aiplatform.googleapis.com/v1/${ENGINE}:query" \
+  --uri="https://${LOCATION}-aiplatform.googleapis.com/v1/${ENGINE}:streamQuery" \
   --http-method=POST \
   --headers="Content-Type=application/json" \
-  --message-body='{"class_method":"async_stream_query","input":{"user_id":"scheduler","message":"Produce today'"'"'s briefing."}}' \
+  --message-body='{"class_method":"stream_query","input":{"user_id":"scheduler","message":"Produce today'"'"'s briefing."}}' \
   --oauth-service-account-email="${SCHEDULER_SA}" \
   --attempt-deadline=1800s \
   --max-retry-attempts=0
@@ -186,21 +186,53 @@ gcloud scheduler jobs create http blogbrief-daily \
 
 Notes on the flags that are not obvious:
 
+- **`:streamQuery`, not `:query`, and `stream_query`, not `async_stream_query`.**
+  `AdkApp` registers no pipeline method under the sync mode — `:query` serves
+  only `get_session`/`list_sessions`/`create_session`/`delete_session`. Posting
+  any query method there returns HTTP 400 `INVALID_ARGUMENT` without running a
+  line of our code. Both streaming methods are reachable at `:streamQuery`;
+  `stream_query` is the SDK default and the one the manual runs in §6 use, so
+  scheduling it means the scheduled path and the hand-tested path are the same
+  path. `deploy.py` holds these as `SCHEDULER_CLASS_METHOD`/`SCHEDULER_ENDPOINT`
+  and prints the full target URI after a successful create; a unit test pins
+  them against `AdkApp.register_operations()` and against this file.
 - `--max-retry-attempts=0`. Exactly one run writes per day — that assumption
   is what makes GCS-synced SQLite safe (plan §4.2). A retry racing a run still
   in flight would have two containers pushing over each other.
 - `--attempt-deadline=1800s` is Scheduler's ceiling on the HTTP call, not Agent
-  Engine's on the invocation. A full run is minutes; plan §8 lists the actual
-  multi-minute invocation limit as still-unverified, and this is where it will
-  show up first.
-- The report date comes from "today in UTC" inside the container, so the cron
-  time zone and the report filename agree only if the schedule is UTC.
+  Engine's on the invocation. Scheduler holds the connection for the whole
+  streamed response, so this has to cover the entire run, not just its start.
+- `0 10 * * *` in `Etc/UTC` is 06:00 US Eastern in summer (05:00 in winter —
+  the job does not follow daylight time). The report date comes from "today in
+  UTC" inside the container, so keep the time zone `Etc/UTC` and the hour well
+  clear of midnight UTC; otherwise the cron date and the report filename can
+  disagree.
 
-Trigger it once immediately rather than waiting for 06:00:
+Trigger it once immediately rather than waiting for the next fire:
 
 ```bash
 gcloud scheduler jobs run blogbrief-daily --project="${PROJECT}" --location="${LOCATION}"
-gcloud scheduler jobs describe blogbrief-daily --project="${PROJECT}" --location="${LOCATION}"
+```
+
+**`jobs run` exiting 0 does not mean the run happened.** It reports that the
+trigger was accepted, not that the target answered 2xx — a 400 from Agent Engine
+looks identical at the shell. Verify against the attempt record and the
+artifacts:
+
+```bash
+# Empty `status:` means the target returned 2xx. `code: 3` is INVALID_ARGUMENT.
+gcloud scheduler jobs describe blogbrief-daily \
+  --project="${PROJECT}" --location="${LOCATION}" \
+  --format="yaml(state,schedule,timeZone,lastAttemptTime,status,httpTarget.uri)"
+
+# The HTTP status Scheduler saw, with the failing URL
+gcloud logging read \
+  'resource.type="cloud_scheduler_job" resource.labels.job_id="blogbrief-daily"' \
+  --project="${PROJECT}" --limit=10 --freshness=12h
+
+# The proof: state and report objects stamped after the trigger
+gcloud storage ls -l "gs://${STATE_BUCKET}/${BLOGBRIEF_STATE_PREFIX:-}/state/"
+gcloud storage ls -l "gs://${STATE_BUCKET}/${BLOGBRIEF_STATE_PREFIX:-}/reports/"
 ```
 
 ## 8. Run the classification eval set (optional, makes live model calls)

@@ -5,10 +5,16 @@ One entry per milestone (IMPLEMENTATION_PLAN §2 "Learning capture"). Newest fir
 ## M7 — Deploy, harden, eval (2026-07-27/28, **COMPLETE — DEPLOYED AND SCHEDULED**)
 
 > Deployed to Agent Engine 2026-07-28 (engine created, two verification runs, Cloud Scheduler
-> firing daily at 06:00 UTC with the OAuth path proven by a manual `jobs run`). The deploy took
-> three attempts; the two failures and what they generalize to are in "The deploy shakedown"
-> below. Still open after deploy: the idle-cost billing check (§8 of the plan) and the optional
+> firing daily at 10:00 UTC = 06:00 US Eastern). The deploy took three attempts, and the
+> scheduler took two more after that; all four failures and what they generalize to are in
+> "The deploy shakedown" and "The scheduler that reported success and did nothing" below.
+> Still open after deploy: the idle-cost billing check (§8 of the plan) and the optional
 > live eval-set run.
+>
+> **Correction (2026-07-28, later).** An earlier version of this entry claimed the scheduled
+> path was "proven by a manual `jobs run`". It was not — that `jobs run` returned 400 and this
+> entry recorded it as a pass. The claim is retracted, not softened; what proves the scheduled
+> path is below.
 
 ### The deploy shakedown (2026-07-28): one lesson, applied twice
 
@@ -63,6 +69,47 @@ Suite went **801 → 883 tests** (801 was `main` after M6), all offline, no new 
 `google-cloud-storage` had been in `pyproject.toml` since M0 and was finally used. Three deployed-
 only stages (`PullStateAgent`, `SyncSourcesAgent`, `PushStateAgent`), a timeout on the last
 unbounded LLM call, a deployment package, and an ADK eval set.
+
+### The scheduler that reported success and did nothing (2026-07-28)
+
+The first scheduled fire, 10:00:03Z, produced no report. Cloud Scheduler's own logs had the
+whole story: `AttemptFinished`, `httpRequest.status: 400`, `status: INVALID_ARGUMENT`, against
+`.../reasoningEngines/<id>:query`. The job posted `class_method: "async_stream_query"` to the
+`:query` endpoint. `AdkApp.register_operations()` says why that can never work:
+
+```
+'':             ['get_session', 'list_sessions', 'create_session', 'delete_session']
+'stream':       ['stream_query']
+'async_stream': ['async_stream_query', 'streaming_agent_run_with_events']
+```
+
+`:query` (`QueryReasoningEngine`) dispatches only the `''` mode — session CRUD, and **no query
+method at all** on `AdkApp`. Both streaming methods route through `StreamQueryReasoningEngine`
+(`_agent_engines.py`'s `_wrap_stream_query_operation` and `_wrap_async_stream_query_operation`
+call the same client method), i.e. `:streamQuery`. The named method was real; the address was
+wrong. Google rejected the request at its front door, so nothing of ours ran and nothing was
+billed — the cheapest possible failure, and the least visible.
+
+Two things made it survive to production, and neither was the wrong endpoint:
+
+1. **The verification path was not the scheduled path.** §6 hand-verified with Python
+   `engine.stream_query(...)` — `:streamQuery`, the working address — while §7 scheduled
+   `:query`. Two runs passed, twice, and proved nothing about the thing that would actually run
+   daily. *Verify the invocation route you are going to ship, not an equivalent-looking one.*
+2. **`gcloud scheduler jobs run` exits 0 when the target returns 400.** It reports that the
+   trigger was accepted. The 03:20:17Z force-run failed with the identical 400 as the scheduled
+   fire seven hours later, and this file recorded it as a pass. *A component reporting success
+   means that component did its part.* Cloud Scheduler correctly said "I placed the call"; it
+   has no opinion on whether anyone answered. This is the M7 packaging lesson in a second
+   costume — the honest check is the artifact (a report object with a fresh timestamp), never
+   the exit code of whatever requested it.
+
+Fixed by pointing the job at `:streamQuery` with `class_method: stream_query`, which also makes
+the scheduled path and the §6 hand-tested path the same path. The constants now live in
+`deploy.py` (`SCHEDULER_CLASS_METHOD`, `SCHEDULER_ENDPOINT`), which prints the full target URI
+after a create, and three tests pin them: against `AdkApp.register_operations()`, against the
+URI shape, and against the `--uri=`/`class_method` lines in `RUNBOOK.md` — the runbook being
+where the drift actually lived, since a job defined only in prose has nothing to check it.
 
 ### The best decision: local mode is *absence*, not a runtime `if`
 
@@ -238,13 +285,17 @@ can actually observe.
 ### Still pending after the deploy
 
 The deploy itself, both verification runs, and the scheduler are done (see "The deploy
-shakedown" and "What the two verification runs proved" above; the cloudpickle question that
+shakedown", "What the two verification runs proved", and "The scheduler that reported success
+and did nothing" above; the cloudpickle question that
 used to live here is answered — it failed, and the lazy-session-factory fallback is now the
 implementation). Remaining:
 
 - **Agent Engine idle cost**: check Billing 24–48h after the deploy (Vertex AI SKUs,
   "Reasoning Engine"), and again after the first scheduled week. The one cost unknown left.
-- The first unattended 06:00 UTC scheduled run, and its report in the bucket the next morning.
+- The first unattended 10:00 UTC scheduled run, and its report in the bucket the next morning.
+  The corrected job has been proven by a manual `jobs run` (empty `status`, fresh GCS objects);
+  what is still unproven is an unattended fire on a day with a real backlog of new articles —
+  which is also the first honest test of the 1800s attempt deadline against a cold workload.
 - The live eval-set run (runbook §8, optional, makes real model calls).
 - Gemini 3.x availability (plan §8, periodic re-check).
 

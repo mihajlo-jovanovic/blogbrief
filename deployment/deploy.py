@@ -98,7 +98,25 @@ CONTAINER_CODE_ROOT = "/code"
 #: The binary's arcname inside the tarball == its path relative to BUILD_DIR.
 BUNDLED_BINARY_ARCNAME = "blogbrief_deployment/bin/blogwatcher-linux-amd64"
 
+#: How Cloud Scheduler invokes the engine (RUNBOOK §7). `AdkApp` registers
+#: *nothing* under the plain sync mode except session CRUD, so the `:query`
+#: endpoint rejects every pipeline method with HTTP 400 INVALID_ARGUMENT --
+#: which is exactly how the first scheduled run failed. `stream_query` and
+#: `async_stream_query` are both served by `:streamQuery`; `stream_query` is
+#: the SDK's documented default and the method the manual runs proved.
+#: `tests/unit/test_deployment.py` pins both against `register_operations()`.
+SCHEDULER_CLASS_METHOD = "stream_query"
+SCHEDULER_ENDPOINT = ":streamQuery"
+
 _IGNORED = shutil.ignore_patterns("__pycache__", "*.pyc", ".DS_Store")
+
+
+def scheduler_job_uri(engine_resource_name: str, location: str) -> str:
+    """The Cloud Scheduler HTTP target that actually runs the pipeline."""
+    return (
+        f"https://{location}-aiplatform.googleapis.com/v1/"
+        f"{engine_resource_name}{SCHEDULER_ENDPOINT}"
+    )
 
 
 def _require_env(name: str) -> str:
@@ -224,6 +242,8 @@ def main() -> None:
 
     print("Created Agent Engine:")
     print(remote_app.resource_name)
+    print("\nCloud Scheduler HTTP target (RUNBOOK §7):")
+    print(scheduler_job_uri(remote_app.resource_name, location))
 
 
 def _load_root_agent(build_dir: Path):  # type: ignore[no-untyped-def]

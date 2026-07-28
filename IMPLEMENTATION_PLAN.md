@@ -261,10 +261,12 @@ Each milestone leaves `main` runnable and tested, and **ends with a `LEARNINGS.m
   tests), `RenderReportAgent` (Jinja2, atomic, golden test), assemble `root_agent`, end-to-end
   smoke ×2 with `FakeLlm` (second run: zero duplicates).
 - **M7 — Deploy + harden + eval. COMPLETE 2026-07-28.** `PullState`/`PushState` GCS agents,
-  Agent Engine deploy from `deployment/`, Cloud Scheduler daily trigger (06:00 UTC), report-to-
-  GCS, ADK eval set for the classify stage, `LEARNINGS.md` writeup. Deployed after a two-failure
-  shakedown (pickled-agent lessons — see the M7 LEARNINGS entry); two verification runs proved
-  the pull→pipeline→push cycle and cross-run dedup in production. (Secret Manager plumbing no
+  Agent Engine deploy from `deployment/`, Cloud Scheduler daily trigger (10:00 UTC = 06:00 US
+  Eastern), report-to-GCS, ADK eval set for the classify stage, `LEARNINGS.md` writeup. Deployed
+  after a two-failure shakedown (pickled-agent lessons — see the M7 LEARNINGS entry); two
+  verification runs proved the pull→pipeline→push cycle and cross-run dedup in production. The
+  scheduler then needed its own fix: it was posting a streaming `class_method` to the sync
+  `:query` endpoint and 400ing silently. (Secret Manager plumbing no
   longer needed for the model after the Gemini decision.)
 
 **First vertical slice** (spec §25): 5–10 sources, `FakeLlm`, local HTTP fixtures, the
@@ -286,9 +288,9 @@ deploy/streaming gotchas). Still open:
   2026-07-27 via `countTokens` probes — five 3.x ID spellings, `us-central1` + `global`, all 404,
   no 403s so not an allowlist gate; running `gemini-2.5-pro` until the frontier tier unlocks —
   check Model Garden periodically).
-- ~~Cloud Scheduler daily trigger (M7)~~ — live 2026-07-28, 06:00 UTC daily. **Agent Engine
-  idle-cost verification in Billing** still open: check 24–48h after deploy and after the first
-  scheduled week.
+- ~~Cloud Scheduler daily trigger (M7)~~ — live 2026-07-28, 10:00 UTC daily (= 06:00 US Eastern;
+  fixed the same day after its first fire 400ed). **Agent Engine idle-cost verification in
+  Billing** still open: check 24–48h after deploy and after the first scheduled week.
 - Sweep spike engines + staging bucket after M0 teardown. The failed first M7 engine was
   deleted before the redeploy; `agent_engines.list()` (runbook §9) is the orphan check.
 

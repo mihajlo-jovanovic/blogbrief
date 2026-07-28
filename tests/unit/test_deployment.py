@@ -328,3 +328,74 @@ def test_the_extra_packages_list_matches_the_staged_tree() -> None:
         "alembic.ini",
     ]
     assert all(not Path(name).is_absolute() for name in deploy_module.EXTRA_PACKAGES)
+
+
+#: Which REST endpoint serves each `register_operations()` mode. From
+#: `vertexai/agent_engines/_agent_engines.py`: the sync wrapper calls
+#: `query_reasoning_engine`, and both stream wrappers call
+#: `stream_query_reasoning_engine`.
+_ENDPOINT_FOR_MODE = {
+    "": ":query",
+    "async": ":query",
+    "stream": ":streamQuery",
+    "async_stream": ":streamQuery",
+}
+
+
+def test_the_scheduler_posts_its_class_method_to_the_endpoint_that_serves_it() -> None:
+    """The first scheduled run 400ed on the *pairing*: `async_stream_query` is
+    a real method, but it is only reachable at `:streamQuery`, and the job
+    posted it to `:query` -- where `AdkApp` serves session CRUD and nothing
+    else. So derive the endpoint from the SDK rather than asserting a literal;
+    the old pairing has to fail this.
+    """
+    from vertexai.agent_engines import AdkApp
+
+    operations = AdkApp.register_operations(AdkApp.__new__(AdkApp))
+    modes = [
+        mode
+        for mode, names in operations.items()
+        if deploy_module.SCHEDULER_CLASS_METHOD in names
+    ]
+
+    assert modes == [
+        "stream"
+    ], f"{deploy_module.SCHEDULER_CLASS_METHOD} is not a stream operation of AdkApp"
+    assert deploy_module.SCHEDULER_ENDPOINT == _ENDPOINT_FOR_MODE[modes[0]]
+    assert deploy_module.SCHEDULER_CLASS_METHOD not in operations[""]
+
+
+def test_the_old_scheduler_pairing_is_the_one_this_rules_out() -> None:
+    """Guards the guard: `async_stream_query` at `:query` must be detectable as
+    wrong, or the test above is only restating a constant.
+    """
+    from vertexai.agent_engines import AdkApp
+
+    operations = AdkApp.register_operations(AdkApp.__new__(AdkApp))
+    modes = [mode for mode, names in operations.items() if "async_stream_query" in names]
+
+    assert modes == ["async_stream"]
+    assert _ENDPOINT_FOR_MODE[modes[0]] != ":query"
+
+
+def test_the_scheduler_uri_targets_the_streaming_endpoint() -> None:
+    uri = deploy_module.scheduler_job_uri(
+        "projects/1/locations/us-central1/reasoningEngines/2", "us-central1"
+    )
+
+    assert uri == (
+        "https://us-central1-aiplatform.googleapis.com/v1/"
+        "projects/1/locations/us-central1/reasoningEngines/2:streamQuery"
+    )
+
+
+def test_the_runbook_schedules_the_endpoint_the_code_declares() -> None:
+    """The scheduler job lives only in the runbook, so the runbook is where it
+    drifted from the SDK. Nothing else pins these two together.
+    """
+    runbook = (Path(deploy_module.__file__).parent / "RUNBOOK.md").read_text()
+    targets = [line for line in runbook.splitlines() if line.strip().startswith("--uri=")]
+
+    assert targets, "the runbook no longer shows a scheduler HTTP target"
+    assert all(deploy_module.SCHEDULER_ENDPOINT in line for line in targets)
+    assert f'"class_method":"{deploy_module.SCHEDULER_CLASS_METHOD}"' in runbook
