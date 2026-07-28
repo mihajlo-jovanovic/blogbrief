@@ -138,6 +138,10 @@ class AcquisitionResult:
         return sum(1 for lookup in self.feeds if not lookup.ok)
 
     @property
+    def feed_success_count(self) -> int:
+        return sum(1 for lookup in self.feeds if lookup.ok)
+
+    @property
     def error_counts(self) -> dict[str, int]:
         counts: dict[str, int] = {}
         for outcome in self.outcomes:
@@ -149,6 +153,30 @@ class AcquisitionResult:
     def all_unprocessable(self) -> bool:
         """Spec 11.6's last clause: work was attempted and none of it survived."""
         return bool(self.outcomes) and not self.fetched_ids
+
+    @property
+    def looks_systemic(self) -> bool:
+        """`all_unprocessable`, with no evidence anywhere that the network works.
+
+        Spec 11.6's escalation exists to stop a run whose own plumbing is
+        broken -- not to veto a report because the day's stragglers stayed
+        flaky. Narrowed 2026-07-27 after a real incremental run died here:
+        the only two articles left to fetch were a comments page that
+        extracts below the word floor and a blog with a local TLS trust
+        problem, both failed again, and the run aborted with 62 summarized
+        articles sitting ready for selection.
+
+        A fetched feed, or a fetched webpage -- even one whose extraction
+        then failed -- is proof the network path works, which makes the
+        failures article-specific; article-specific failures are charged to
+        the articles (their `fetch_attempts` ceiling retires them), never to
+        the run.
+        """
+        return (
+            self.all_unprocessable
+            and self.feed_success_count == 0
+            and self.webpage_fetch_count == 0
+        )
 
 
 @dataclass

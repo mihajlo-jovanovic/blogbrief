@@ -385,10 +385,12 @@ def test_a_feed_failure_alone_does_not_fail_anything(harness: Harness) -> None:
     assert harness.row(ids[FULL_URL]).status == constants.ARTICLE_STATE_FETCHED
 
 
-def test_every_candidate_failing_fails_the_run(harness: Harness) -> None:
-    """Spec 11.6's last clause: "unless every candidate becomes unprocessable"."""
+def test_every_candidate_failing_with_the_network_down_fails_the_run(harness: Harness) -> None:
+    """Spec 11.6's last clause, narrowed to `looks_systemic`: everything failed
+    and nothing on the network worked -- not even the feed."""
     run_id = harness.start_run()
     harness.add_articles(run_id, {"url": TEASER_URL}, {"url": BARE_URL})
+    harness.recorder.responses[FEED_URL] = lambda request: httpx.Response(500)
     harness.recorder.responses[TEASER_URL] = lambda request: httpx.Response(404)
     harness.recorder.responses[BARE_URL] = lambda request: httpx.Response(410)
 
@@ -404,6 +406,32 @@ def test_every_candidate_failing_fails_the_run(harness: Harness) -> None:
         assert run.status == constants.RUN_STATUS_FAILED
         assert run.error_code == "CONTENT_PIPELINE_ALL_UNPROCESSABLE"
         assert run.completed_at is not None
+
+
+def test_every_candidate_failing_on_a_healthy_network_does_not_fail_the_run(
+    harness: Harness,
+) -> None:
+    """The 2026-07-27 incident shape: only flaky stragglers were left to fetch,
+    all of them failed, but the feed fetch proved the network fine -- the run
+    must go on to select from the already-summarized pool."""
+    run_id = harness.start_run()
+    ids = harness.add_articles(run_id, {"url": TEASER_URL}, {"url": BARE_URL})
+    harness.recorder.responses[TEASER_URL] = lambda request: httpx.Response(404)
+    harness.recorder.responses[BARE_URL] = lambda request: httpx.Response(410)
+
+    state = drive(
+        harness.agent(),
+        initial_state={state_keys.RUN_ID: run_id},
+        session_id="stragglers-only",
+    )
+
+    assert state[state_keys.FETCH]["fetched"] == 0
+    assert state[state_keys.FETCH]["failed"] == 2
+    assert harness.row(ids[TEASER_URL]).last_error_code == constants.ERROR_FETCH_HTTP_STATUS
+
+    with harness.session_factory() as session:
+        run = get_run(session, run_id)
+        assert run.status == constants.RUN_STATUS_RUNNING  # not failed: the run goes on
 
 
 def test_the_escalation_can_be_turned_off(harness: Harness) -> None:

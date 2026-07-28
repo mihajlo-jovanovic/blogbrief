@@ -82,8 +82,11 @@ class FetchExtractAgent(IngestionStageAgent):
                 configuration per invocation and closed again afterwards.
             eligible_states: Overrides which `articles.status` values may be
                 acquired; see the module docstring on input wiring.
-            fail_when_all_unprocessable: Spec 11.6's escalation. Off, a pass in
-                which every article failed still returns normally.
+            fail_when_all_unprocessable: Spec 11.6's escalation, narrowed to
+                `AcquisitionResult.looks_systemic` (see its docstring): a pass
+                in which every article failed still returns normally when
+                anything on the network demonstrably worked. Off, even a
+                systemic-looking pass returns normally.
             input_key: Which session-state key holds this run's article IDs.
                 `state_keys.TO_FETCH_IDS` once the classify stage runs ahead of
                 this one; see the module docstring.
@@ -114,10 +117,11 @@ class FetchExtractAgent(IngestionStageAgent):
             _logger.error("content stage failed: %s", exc.message)
             raise
 
-        if self._fail_when_all_unprocessable and result.all_unprocessable:
+        if self._fail_when_all_unprocessable and result.looks_systemic:
             failure = ContentPipelineError(
-                f"every candidate became unprocessable: {len(result.failed_ids)} article(s) "
-                f"failed, {result.feed_failure_count} feed fetch failure(s); "
+                f"every candidate became unprocessable with no successful network "
+                f"operation: {len(result.failed_ids)} article(s) failed, "
+                f"{result.feed_failure_count} feed fetch failure(s); "
                 f"errors={result.error_counts}"
             )
             self._fail_run(run_id, failure)

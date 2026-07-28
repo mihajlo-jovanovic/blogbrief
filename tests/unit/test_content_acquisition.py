@@ -21,10 +21,13 @@ from blogbrief.config import Config
 from blogbrief.content.acquisition import (
     CLASSIFIED_ELIGIBLE_STATES,
     INTERIM_ELIGIBLE_STATES,
+    AcquisitionResult,
+    ArticleOutcome,
     acquire_content,
     map_discovered_feed_urls,
     select_articles,
 )
+from blogbrief.content.feeds import FeedLookup
 from blogbrief.db.models import Article as ArticleRow
 from blogbrief.db.repositories import upsert_sources
 from blogbrief.ingestion.runs import effective_config_hash, start_run
@@ -344,6 +347,45 @@ def test_a_private_network_target_fails_the_article_not_the_run(
     assert set(result.failed_ids) == {ids[OTHER_URL], ids[TEASER_URL]}
     assert result.error_counts == {constants.ERROR_FETCH_PRIVATE_NETWORK: 2}
     assert result.all_unprocessable is True
+    assert result.looks_systemic is True  # nothing on the network worked
+
+
+def test_total_failure_with_a_working_network_is_not_systemic() -> None:
+    """The 2026-07-27 incident: a fetched feed and a fetched-but-unextractable
+    page are both proof the network works, so the failures belong to the
+    articles, not the run."""
+    fetched_but_empty = ArticleOutcome(
+        article_id="a1",
+        source_id="s1",
+        canonical_url="https://blog.example.test/comments",
+        status=constants.ARTICLE_STATE_FETCH_PENDING,
+        fetched_webpage=True,
+        error_code=constants.ERROR_CONTENT_EXTRACTION_EMPTY,
+    )
+    connection_failed = ArticleOutcome(
+        article_id="a2",
+        source_id="s2",
+        canonical_url="https://blog.example.test/tls-trouble",
+        status=constants.ARTICLE_STATE_FETCH_PENDING,
+        error_code=constants.ERROR_FETCH_CONNECTION_FAILED,
+    )
+    healthy_feed = FeedLookup(source_id="s1", feed_url="https://blog.example.test/feed.xml")
+
+    with_feed = AcquisitionResult(
+        outcomes=(fetched_but_empty, connection_failed), feeds=(healthy_feed,)
+    )
+    assert with_feed.all_unprocessable is True
+    assert with_feed.looks_systemic is False
+
+    # Even without a feed, the fetched-then-unextractable page alone is enough.
+    without_feed = AcquisitionResult(outcomes=(fetched_but_empty, connection_failed))
+    assert without_feed.all_unprocessable is True
+    assert without_feed.looks_systemic is False
+
+    # And with neither signal, the same failures are systemic.
+    dark = AcquisitionResult(outcomes=(connection_failed,))
+    assert dark.all_unprocessable is True
+    assert dark.looks_systemic is True
 
 
 def test_a_successful_refetch_clears_a_previous_error(session_factory, config, seed) -> None:

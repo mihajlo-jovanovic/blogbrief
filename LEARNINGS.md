@@ -167,6 +167,26 @@ metric scores in-band, out-of-band, renamed-id, and malformed responses correctl
    nothing at import time, and moving it in is what lets `tests/unit/test_deployment.py` import the
    module and exercise `stage_package` and `engine_env_vars` directly.
 
+### Second production incident: the all-unprocessable guard misfired (2026-07-27)
+
+The first incremental run after the clean-DB bootstrap died with
+`CONTENT_PIPELINE_ALL_UNPROCESSABLE` — while 62 summarized articles sat ready for selection.
+Discovery had (correctly) admitted only 2 genuinely-new articles, both classified irrelevant, so
+the only fetch work left was the retry queue: a comments page that extracts below the word floor
+and a blog with a local TLS trust problem. Both failed again, `all_unprocessable` was literally
+true, and spec 11.6's escalation killed the run before rank/select.
+
+The guard conflated "every attempt failed" with "the pipeline is broken". The run's own log
+contained the disproof: the HN feed fetch succeeded, and the comments page *was* fetched (it
+failed at extraction). The narrowed predicate, `AcquisitionResult.looks_systemic`, escalates only
+when nothing on the network worked at all — no feed fetched, no webpage body retrieved. A fetched
+feed or a fetched-but-unextractable page is proof the network path is fine, which makes the
+failures article-specific, and article-specific failures are charged to the articles (their
+`fetch_attempts` ceiling retires them), never to the run. The lesson generalizes: an
+abort-everything guard needs a *systemic* signal, not a vacuous universal quantifier — "all N
+failed" is weak evidence when N is 2 and strong only when the failures share a cause the stage
+can actually observe.
+
 ### Still pending (the human's half)
 
 - Buckets, IAM, the deploy itself, one manual invocation, then a **second** one — the second is
