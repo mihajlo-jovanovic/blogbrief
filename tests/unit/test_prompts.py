@@ -31,10 +31,11 @@ def config(tmp_path: Path):
 
 
 def test_each_operation_has_the_spec_named_version_identifier() -> None:
-    """Spec 13.4 gives these three identifiers as its example."""
+    """Spec 13.4 gives these identifiers as its example; the two v2s are the
+    2026-07-27 dense-format change, which altered both output contracts."""
     assert classify.VERSION == "preview-classifier-v1"
-    assert summarize.VERSION == "article-summary-v1"
-    assert synthesize.VERSION == "daily-synthesis-v1"
+    assert summarize.VERSION == "article-summary-v2"
+    assert synthesize.VERSION == "daily-synthesis-v2"
 
 
 def test_prompt_versions_maps_every_llm_calls_operation() -> None:

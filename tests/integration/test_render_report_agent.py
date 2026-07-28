@@ -55,10 +55,22 @@ GOLDEN_DIR = Path(__file__).resolve().parents[1] / "golden"
 REPORT_DATE = date(2026, 7, 20)
 SEEDED_AT = datetime(2026, 7, 20, 6, 0)
 
-# Three genuinely distinct articles from two sources. Distinctness matters: M5
-# learned that near-duplicate inputs make a real model narrate one story as if
-# it were two, and a golden fixture that models the failure mode is a bad
-# fixture.
+# Six genuinely distinct articles from two sources, in two themed sections plus
+# a "Worth noting" mention. Two things the fixture is deliberately shaped for:
+#
+# - Distinctness. M5 learned that near-duplicate inputs make a real model
+#   narrate one story as if it were two, and a golden fixture that models the
+#   failure mode is a bad fixture.
+# - Density. Since 2026-07-27 the report is a 12-15 article scan, not four
+#   essays, so the golden has to be long enough to *look* like one: several
+#   entries in a row, each a framing sentence and a few bullets. A three-article
+#   golden could not show whether the format survives repetition, which is the
+#   only thing that matters about it.
+#
+# Each spec's prose is written to the `article-summary-v2` contract: `summary`
+# is one sentence, `details` are bullet-length facts, `why_it_matters` is one
+# clause. `article-observability` carries no facts at all, which is how a
+# commentary piece renders (one bullet, the consequence).
 ARTICLES = (
     {
         "id": "article-chunking",
@@ -66,24 +78,18 @@ ARTICLES = (
         "title": "What we learned putting a vector index behind a 40k-document corpus",
         "url": "https://blog.example.test/vector-index",
         "topic": "retrieval",
-        "words": 140,
+        "words": 110,
         "relevance": 0.95,
         "summary": (
-            "Replacing a keyword index with a vector one moved recall@10 from 61% to "
-            "72%, but only after the chunking strategy changed: fixed-size 512-token "
-            "splits cut sentences in half, while a sentence-window strategy kept the "
-            "surrounding context. The window index cost 2.3x the storage and 4x the "
-            "build time."
+            "A team swapped a keyword index for a vector one and found the chunking "
+            "strategy mattered more than the embedding model."
         ),
-        "why_it_matters": (
-            "The default chunking in most tutorials is the thing to measure first, "
-            "not the embedding model."
-        ),
+        "why_it_matters": "Measure chunking before shopping for a better embedding model",
         "takeaway": "Chunking dominated every other retrieval choice they measured.",
         "details": (
             "Recall@10 went from 61% to 72% at the same token budget",
-            "The sentence-window index was 2.3x larger",
-            "Cross-encoder reranking added 3 points of recall and 180ms of p95 latency",
+            "Fixed-size 512-token splits cut sentences in half; sentence windows did not",
+            "The sentence-window index cost 2.3x the storage and 4x the build time",
         ),
     },
     {
@@ -92,23 +98,73 @@ ARTICLES = (
         "title": "SQLite's WAL mode is not a write-scaling strategy",
         "url": "https://blog.example.test/sqlite-wal",
         "topic": "databases",
-        "words": 110,
+        "words": 95,
         "relevance": 0.85,
         "summary": (
-            "WAL mode removes the reader-blocks-writer problem but leaves a single "
-            "writer, so a benchmark that scales readers looks like a write win and is "
-            "not one. The post shows a workload where enabling WAL improved p50 by 40% "
-            "and left p99 write latency unchanged."
+            "WAL mode removes the reader-blocks-writer problem but leaves the single "
+            "writer exactly where it was."
         ),
-        "why_it_matters": (
-            "A single-writer database is a capacity decision, and WAL does not change "
-            "it."
-        ),
+        "why_it_matters": "A single-writer database is a capacity decision WAL does not defer",
         "takeaway": "WAL fixes read concurrency, not write throughput.",
         "details": (
             "p50 improved 40%; p99 write latency was unchanged",
-            "Checkpoint starvation showed up only under sustained reads",
+            "A reader-scaling benchmark reads as a write win and is not one",
+            "Checkpoint starvation appeared only under sustained reads",
         ),
+    },
+    {
+        "id": "article-postgres",
+        "source_id": "example",
+        "title": "Partial indexes paid for themselves in a week",
+        "url": "https://blog.example.test/partial-indexes",
+        "topic": "databases",
+        "words": 80,
+        "relevance": 0.80,
+        "summary": (
+            "Replacing three full indexes with partial ones on a 400M-row table cut "
+            "write amplification without touching read plans."
+        ),
+        "why_it_matters": "Index size is a write cost, and most rows are never queried",
+        "takeaway": "Most of an index covers rows nobody queries.",
+        "details": (
+            "Index footprint fell from 71GB to 9GB",
+            "Bulk insert throughput rose 3.1x; no query plan regressed",
+        ),
+    },
+    {
+        "id": "article-tokenizer",
+        "source_id": "other",
+        "title": "Your tokenizer is quietly changing your eval numbers",
+        "url": "https://other.example.test/tokenizer-drift",
+        "topic": "evaluation",
+        "words": 90,
+        "relevance": 0.88,
+        "summary": (
+            "Two tokenizer revisions of the same model family produced a four-point "
+            "gap on an unchanged benchmark."
+        ),
+        "why_it_matters": "Pin the tokenizer revision or the eval measures the tokenizer",
+        "takeaway": "An eval without a pinned tokenizer measures two things at once.",
+        "details": (
+            "Four points of accuracy moved with no change to weights or prompts",
+            "Whitespace handling accounted for most of the gap",
+        ),
+    },
+    {
+        "id": "article-observability",
+        "source_id": "other",
+        "title": "Against dashboards",
+        "url": "https://other.example.test/against-dashboards",
+        "topic": "operations",
+        "words": 45,
+        "relevance": 0.72,
+        "summary": (
+            "An argument that dashboards encode yesterday's outage and quietly stop "
+            "being read."
+        ),
+        "why_it_matters": "Alerting on a question beats maintaining a wall of answered ones",
+        "takeaway": "A dashboard is a frozen answer to a question nobody is asking now.",
+        "details": (),
     },
     {
         "id": "article-supply-chain",
@@ -116,14 +172,13 @@ ARTICLES = (
         "title": "A postmortem of the npm token leak",
         "url": "https://other.example.test/npm-postmortem",
         "topic": "security",
-        "words": 90,
+        "words": 70,
         "relevance": 0.70,
         "summary": (
-            "A publish token committed to a private repository was exfiltrated through "
-            "a CI log that echoed the environment. The postmortem is mostly about how "
-            "long the token stayed valid afterwards."
+            "A publish token reached a CI log that echoed the environment, and stayed "
+            "valid for nine days afterwards."
         ),
-        "why_it_matters": "Token lifetime, not token secrecy, was the control that failed.",
+        "why_it_matters": "Token lifetime, not token secrecy, was the control that failed",
         "takeaway": "The token leaked through a CI log, and stayed valid for nine days.",
         "details": (),
     },
@@ -132,18 +187,23 @@ ARTICLES = (
 BRIEF = DailyBrief(
     headline="Storage and retrieval choices dominated today's writing.",
     key_themes=(
-        "Two posts revisit assumptions about how data is stored and retrieved, and a "
-        "third reads as a reminder that credentials leak through the boring paths."
+        "Today's posts are mostly about defaults that turned out to be expensive, in "
+        "retrieval indexes, in database indexes, and in evaluation harnesses."
     ),
     sections=[
         BriefSection(
             title="Retrieval and storage",
             overview=(
-                "Both posts measure a default that turned out to be wrong, and both "
-                "report the size of the tradeoff rather than asserting a winner."
+                "Three posts measure a default rather than asserting one, and all "
+                "three report the size of the tradeoff they found."
             ),
-            article_ids=["article-chunking", "article-sqlite"],
-        )
+            article_ids=["article-chunking", "article-sqlite", "article-postgres"],
+        ),
+        BriefSection(
+            title="Measurement and operations",
+            overview="Two arguments about instruments that quietly stop telling the truth.",
+            article_ids=["article-tokenizer", "article-observability"],
+        ),
     ],
     worth_noting_article_ids=["article-supply-chain"],
 )
@@ -283,8 +343,8 @@ def base_state(run_id: str, selected: list[str], **overrides: Any) -> dict[str, 
         state_keys.SELECTED_IDS: selected,
         # ADK's `output_key` stores the dumped model, not the model.
         state_keys.BRIEF: BRIEF.model_dump(exclude_none=True),
-        state_keys.FETCH: {"fetched": 3, "failed": 1},
-        state_keys.SUMMARIZATION: {"summarized": 3, "failed": 0},
+        state_keys.FETCH: {"fetched": 6, "failed": 1},
+        state_keys.SUMMARIZATION: {"summarized": 6, "failed": 0},
         state_keys.SCORES: {"unscored": 0},
     }
     state.update(overrides)
@@ -392,7 +452,7 @@ def test_a_selected_article_the_brief_forgot_is_still_reported(harness: Harness)
     assert f"## {WORTH_NOTING_SECTION}" in text
     assert "SQLite's WAL mode" in text
     assert "npm token leak" in text
-    assert state[state_keys.REPORT]["articles"] == 3
+    assert state[state_keys.REPORT]["articles"] == 6
 
 
 def test_a_section_whose_articles_all_vanished_is_not_rendered(harness: Harness) -> None:
@@ -452,12 +512,11 @@ def test_a_title_already_polluted_in_the_database_renders_sanitized(
     )
     text = Path(state[state_keys.REPORT_PATH]).read_text(encoding="utf-8")
 
-    heading = next(line for line in text.splitlines() if line.startswith("### Featured"))
-    assert heading == (
-        "### FeaturedHow we contain Claude across productsAs agents grow more capable, "
+    heading = next(line for line in text.splitlines() if line.startswith("### [Featured"))
+    label = "FeaturedHow we contain Claude across productsAs agents grow more capable, " \
         "so does their potential blast radius. The engineering question is how to cap it…"
-    )
-    assert len(heading) - len("### ") <= constants.MAX_ARTICLE_TITLE_CHARS
+    assert heading == f"### [{label}](https://blog.example.test/vector-index)"
+    assert len(label) <= constants.MAX_ARTICLE_TITLE_CHARS
     # The teaser's tail is gone, and the database is left exactly as it was:
     # this layer defends the report, it does not migrate rows.
     assert "Cowork" not in text
@@ -474,7 +533,7 @@ def test_an_article_without_a_stored_summary_is_left_out(harness: Harness) -> No
         session_id="missing-summary",
     )
 
-    assert state[state_keys.REPORT]["articles"] == 3
+    assert state[state_keys.REPORT]["articles"] == 6
 
 
 # ---------------------------------------------------------------------------
@@ -494,7 +553,7 @@ def test_the_report_and_its_items_are_persisted(harness: Harness) -> None:
     assert stored.run_id == run_id
     assert stored.file_path == state[state_keys.REPORT_PATH]
     assert stored.report_date == REPORT_DATE
-    assert stored.selected_article_count == 3
+    assert stored.selected_article_count == 6
     assert stored.source_count == 2
     assert stored.word_count == state[state_keys.REPORT]["word_count"]
     # Spec 9.2 keeps the structured synthesis alongside the rendered file.
@@ -502,13 +561,16 @@ def test_the_report_and_its_items_are_persisted(harness: Harness) -> None:
 
     items = sorted(harness.report_items(), key=lambda item: item.rank)
     assert [item.article_id for item in items] == ids
-    assert [item.rank for item in items] == [1, 2, 3]
+    assert [item.rank for item in items] == [1, 2, 3, 4, 5, 6]
     assert [item.section for item in items] == [
         "Retrieval and storage",
         "Retrieval and storage",
+        "Retrieval and storage",
+        "Measurement and operations",
+        "Measurement and operations",
         WORTH_NOTING_SECTION,
     ]
-    assert [item.allocated_words for item in items] == [140, 110, 90]
+    assert [item.allocated_words for item in items] == [110, 95, 80, 90, 45, 70]
 
 
 def test_the_selected_articles_become_reported(harness: Harness) -> None:
@@ -561,7 +623,7 @@ def test_a_rerun_on_the_same_date_replaces_the_rows_rather_than_adding_to_them(
     drive(harness.agent(), initial_state=base_state(run_id, ids), session_id="replace-2")
 
     assert len(harness.report_rows()) == 1
-    assert len(harness.report_items()) == 3
+    assert len(harness.report_items()) == 6
     assert len(list(harness.reports_directory.glob("*.md"))) == 1
 
 
@@ -579,13 +641,13 @@ def test_state_carries_the_report_path_and_a_flat_summary(harness: Harness) -> N
     state.pop(state_keys.BRIEF)  # the model's prose, written by the synthesis stage
 
     summary = state[state_keys.REPORT]
-    assert summary["articles"] == 3
-    assert summary["sections"] == 1
+    assert summary["articles"] == 6
+    assert summary["sections"] == 2
     assert summary["worth_noting"] == 1
     assert summary["empty"] is False
     assert summary["sources_checked"] == 2
-    assert summary["new_articles"] == 3
-    assert summary["analyzed"] == 3
+    assert summary["new_articles"] == 6
+    assert summary["analyzed"] == 6
     assert summary["failed"] == 1  # one fetch failure, from state["fetch"]
 
     serialized = json.dumps(state)

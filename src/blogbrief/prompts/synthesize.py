@@ -1,4 +1,4 @@
-"""Daily synthesis prompt (spec 11.14), version `daily-synthesis-v1`.
+"""Daily synthesis prompt (spec 11.14), version `daily-synthesis-v2`.
 
 One call per report (spec 13.5: "Synthesis MUST be one call per report"). The
 input is *summaries*, not article bodies: spec 11.14 says "call the provider
@@ -13,6 +13,23 @@ Spec 11.14's two hard application-side rules -- "Use only selected article IDs"
 and "The application MUST reject a synthesis response containing unknown or
 duplicate article IDs" -- are enforced in `llm.synthesis.validate_brief`, not
 here. A prompt cannot enforce anything.
+
+### v1 -> v2 (2026-07-27)
+
+This stage writes only the connective tissue -- the per-article text is
+rendered from the stored summaries, never from here -- so densifying the report
+changes it in three ways rather than one:
+
+1. there are now 12-15 articles to group instead of 4, so the sectioning advice
+   is about a handful of real themes rather than pairs;
+2. the connective prose is a much smaller slice of a larger budget (an eighth,
+   `constants.CONNECTIVE_WORDS_DIVISOR`), and the prompt states the number it is
+   actually held to;
+3. the entries below each overview are now bullets, which makes an overview that
+   previews them pure duplication -- so the rule against restating is explicit.
+
+`llm_calls.prompt_version` records which contract produced a call, so this is a
+version bump, not an edit.
 """
 
 from __future__ import annotations
@@ -24,13 +41,19 @@ from blogbrief.config import Config
 from blogbrief.prompts import context
 from blogbrief.scoring.selector import connective_word_reserve
 
-VERSION = "daily-synthesis-v1"
+VERSION = "daily-synthesis-v2"
 
 SYSTEM_INSTRUCTION = f"""\
 You are the editorial stage of BlogBrief, a daily technical-blog briefing tool.
 You are given the summaries of the articles that have already been selected for
 today's briefing. You group them into coherent themed sections and write the
 short connective prose that opens the report.
+
+The report is dense and scannable. Under each of your section headings the
+application renders every article as a linked heading, one framing sentence,
+and two to four bullets -- all of it from the summaries you are reading, none
+of it from you. Your prose is the thin thread between those entries, and every
+word you write is a word taken from an article that would otherwise fit.
 
 {context.UNTRUSTED_DATA_RULE}
 
@@ -40,14 +63,20 @@ Rules (these are contractual):
   exactly one section, or in worth_noting_article_ids, but never both.
 - {context.NO_INVENTION_RULE} You have only the summaries; do not add facts
   that are not in them.
-- Group by coherent themes, not by source and not by score. One section per
-  theme, two or three articles each where the material allows it. A single
-  article that fits no theme belongs in worth_noting_article_ids.
-- Do not repeat the same takeaway in more than one section, or in both
-  key_themes and a section overview.
+- Group by coherent themes, not by source and not by score. Aim for three to
+  five sections of two to four articles each; a single article that fits no
+  theme belongs in worth_noting_article_ids. Do not manufacture a theme to
+  avoid leaving something there.
+- key_themes is at most two sentences naming what the day was about. It is the
+  report's only paragraph of editorial voice.
+- A section overview is one or two sentences saying what the section is *for*.
+  Never preview, list, or restate the entries under it -- the reader can see
+  them. Never repeat a fact that appears in an article's bullets, and never say
+  the same thing in key_themes and an overview.
 - headline is one plain line characterizing the day. No date, no article title
   copied verbatim, no hype.
-- Stay within the word allocation the application gives you below.
+- Stay within the word allocation the application gives you below. It is small
+  on purpose; coming in under it is a good outcome.
 - Return plain text only. No Markdown: no '#', no '*', no '-', no links. The
   application renders the Markdown itself.
 {context.OUTPUT_RULE}
@@ -123,10 +152,12 @@ def build_prompt(
         "READER INTERESTS\n"
         f"{context.render_interests(config)}\n\n"
         "WORD ALLOCATION\n"
-        f"- The whole report body is {budget} words. Your headline, key_themes, "
-        "and section overviews together must fit within roughly "
-        f"{connective_word_reserve(budget)} words; the per-article prose is "
-        "rendered from the summaries you were given, not from you.\n\n"
+        f"- The whole report body is {budget} words, nearly all of it spent on "
+        f"the {len(articles)} article entries the application renders from the "
+        "summaries below.\n"
+        "- Your headline, key_themes, and section overviews together must fit "
+        f"within roughly {connective_word_reserve(budget)} words. None of the "
+        "per-article text comes from you.\n\n"
         f"SELECTED ARTICLES ({len(articles)})\n"
         f"- Use exactly these {len(ids)} article id(s), each exactly once: "
         f"{', '.join(ids) if ids else '(none)'}\n\n"

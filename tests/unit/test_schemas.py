@@ -6,6 +6,7 @@ import pytest
 from google.genai import _transformers as genai_transformers
 from pydantic import BaseModel, ValidationError
 
+from blogbrief import constants
 from blogbrief.schemas import (
     ArticleScore,
     ArticleSummary,
@@ -125,6 +126,40 @@ def test_technical_details_may_be_empty_for_commentary() -> None:
         }
     )
     assert summary.technical_details == []
+
+
+def test_too_many_bullets_are_trimmed_rather_than_rejected() -> None:
+    """Same reasoning as `_clamp_unit`: a hard cap would throw away a whole
+    article, and its whole LLM call, because the model was enthusiastic."""
+    summary = ArticleSummary.model_validate(
+        {
+            "article_id": "a1",
+            "primary_topic": "databases",
+            "key_takeaway": "k",
+            "summary": "s",
+            "why_it_matters": "w",
+            "technical_details": [f"fact {index}" for index in range(9)],
+            "estimated_report_words": 90,
+        }
+    )
+    assert summary.technical_details == ["fact 0", "fact 1", "fact 2"]
+    assert len(summary.technical_details) == constants.MAX_TECHNICAL_DETAIL_BULLETS
+
+
+def test_blank_and_multiline_bullets_are_normalized() -> None:
+    """Each bullet renders on one Markdown line, so it has to be one line."""
+    summary = ArticleSummary.model_validate(
+        {
+            "article_id": "a1",
+            "primary_topic": "databases",
+            "key_takeaway": "k",
+            "summary": "s",
+            "why_it_matters": "w",
+            "technical_details": ["   ", "p50 improved\n  40%", ""],
+            "estimated_report_words": 90,
+        }
+    )
+    assert summary.technical_details == ["p50 improved 40%"]
 
 
 def test_daily_brief_matches_the_spec_field_set() -> None:

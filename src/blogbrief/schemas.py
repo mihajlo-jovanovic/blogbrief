@@ -31,6 +31,8 @@ from typing import Annotated
 
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field
 
+from blogbrief import constants
+
 
 def _clamp_unit(value: object) -> object:
     """Clamp a numeric dimension into `[0, 1]` (spec 11.12).
@@ -49,6 +51,24 @@ def _clamp_unit(value: object) -> object:
 
 UnitInterval = Annotated[float, BeforeValidator(_clamp_unit)]
 """A scoring dimension in `[0, 1]`, clamped on the way in (spec 11.12)."""
+
+
+def _trim_bullets(value: object) -> object:
+    """Normalize a bullet list: drop blanks, collapse space, cap the length.
+
+    Trimming rather than rejecting, for the same reason `_clamp_unit` clamps: a
+    hard `max_length` would fail the whole article -- and cost its whole LLM
+    call -- because the model was enthusiastic. Non-list input is passed through
+    so pydantic produces its own type error.
+    """
+    if not isinstance(value, list):
+        return value
+    cleaned = [" ".join(str(item).split()) for item in value]
+    return [item for item in cleaned if item][: constants.MAX_TECHNICAL_DETAIL_BULLETS]
+
+
+BulletList = Annotated[list[str], BeforeValidator(_trim_bullets)]
+"""Short factual bullets, normalized and capped at `MAX_TECHNICAL_DETAIL_BULLETS`."""
 
 
 class _Schema(BaseModel):
@@ -123,7 +143,23 @@ class ClassificationBatch(_Schema):
 
 
 class ArticleSummary(_Schema):
-    """The summary half of the full-content call (spec 11.11)."""
+    """The summary half of the full-content call (spec 11.11).
+
+    Retuned on 2026-07-27 for the dense report format. The rendered entry is a
+    framing sentence and a few bullets, so the fields now map onto it one for
+    one instead of onto three prose paragraphs:
+
+    - `summary` is the framing sentence,
+    - `technical_details` are the first bullets,
+    - `why_it_matters` is the last bullet
+      (`report.render.ReportArticle.bullets` assembles them),
+    - `key_takeaway` is unchanged and still carries the "Worth noting" one-liner
+      and the synthesis stage's shortest handle on the article.
+
+    The field *names* survived a format change that made two of them slightly
+    inapt, because `article_summaries` stores each one in a column of the same
+    name and a rename would have cost a migration for no behavioural gain.
+    """
 
     article_id: str = Field(
         description="The exact article id given in the input, copied verbatim."
@@ -136,24 +172,30 @@ class ArticleSummary(_Schema):
     )
     summary: str = Field(
         description=(
-            "Two to four sentences of plain prose. Mechanisms, tradeoffs, "
-            "evidence, consequences. No Markdown, no bullet characters."
+            "ONE sentence, at most 30 words, framing what the article is and "
+            "what it found. Not a paragraph. The details belong in "
+            "technical_details. No Markdown, no bullet characters."
         )
     )
     why_it_matters: str = Field(
-        description="One or two sentences on the consequence for a practitioner."
+        description=(
+            "One short bullet-length clause on the consequence for a "
+            "practitioner. At most 25 words. It is rendered as a bullet, so no "
+            "'This matters because' preamble."
+        )
     )
-    technical_details: list[str] = Field(
+    technical_details: BulletList = Field(
         default_factory=list,
         description=(
-            "Up to four short factual details drawn only from the article. "
-            "Empty when the article is primarily commentary."
+            "Two or three bullet-length facts drawn only from the article: "
+            "numbers, mechanisms, tradeoffs. At most 20 words each, no "
+            "sentence padding. One is acceptable for a short commentary piece."
         ),
     )
     estimated_report_words: int = Field(
         description=(
             "How many words this article deserves in a shared daily briefing, "
-            "between 40 and 200."
+            "between 30 for a minor item and 120 for a substantial one."
         )
     )
 
@@ -181,8 +223,8 @@ class BriefSection(_Schema):
     title: str = Field(description="A short plain-text section title. No Markdown.")
     overview: str = Field(
         description=(
-            "Two to four sentences tying this section's articles together. "
-            "Plain text only."
+            "One or two sentences tying this section's articles together, and "
+            "nothing the entries below already say. Plain text only."
         )
     )
     article_ids: list[str] = Field(
@@ -197,7 +239,10 @@ class DailyBrief(_Schema):
         description="One plain-text line characterizing the day. No Markdown, no date."
     )
     key_themes: str = Field(
-        description="Two to three sentences naming the day's themes. Plain text."
+        description=(
+            "At most two sentences naming the day's themes. Plain text. This is "
+            "the report's only editorial paragraph; keep it that way."
+        )
     )
     sections: list[BriefSection] = Field(
         description="Coherent themed groupings. Every supplied article id appears exactly once."
@@ -221,6 +266,7 @@ __all__ = [
     "ArticleScore",
     "ArticleSummary",
     "BriefSection",
+    "BulletList",
     "ClassificationBatch",
     "DailyBrief",
     "ScoredArticleSummary",

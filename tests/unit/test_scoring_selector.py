@@ -9,7 +9,7 @@ which is the whole point of keeping the algorithm pure.
 from __future__ import annotations
 
 import random
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -23,6 +23,7 @@ from blogbrief.scoring.selector import (
     EXCLUDED_BELOW_MINIMUM_RELEVANCE,
     EXCLUDED_DUPLICATE_URL,
     EXCLUDED_NO_SUMMARY,
+    EXCLUDED_STALE,
     EXCLUDED_TOPIC_CAP,
     EXCLUDED_WORD_BUDGET,
     UNTOPICED,
@@ -33,6 +34,8 @@ from blogbrief.scoring.selector import (
     connective_word_reserve,
     eligible_candidates,
     exclusion_reason,
+    freshness_cutoff,
+    is_stale,
     rank_candidates,
     select_articles,
     sort_key,
@@ -40,6 +43,7 @@ from blogbrief.scoring.selector import (
 from tests.conftest import make_config
 
 NOW = datetime(2026, 7, 20, 12, 0, tzinfo=UTC)
+REPORT_DAY = NOW.date()
 
 # Permissive by default so each test constrains exactly the one thing it is
 # about. Individual tests tighten what they need.
@@ -208,6 +212,129 @@ def test_a_missing_summary_is_reported_before_a_low_score() -> None:
     assert exclusion_reason(both, editorial) == EXCLUDED_NO_SUMMARY
 
 
+# ---------------------------------------------------------------------------
+# Freshness (`editorial.max_article_age_days`, 2026-07-27)
+# ---------------------------------------------------------------------------
+
+WEEKLY = Editorial(minimum_relevance=0.0, minimum_final_score=0.0, max_article_age_days=7)
+
+
+def test_an_article_exactly_at_the_cutoff_is_still_fresh() -> None:
+    """Inclusive: day seven of a seven-day window is inside the window."""
+    edge = candidate("edge", published_at=datetime(2026, 7, 13, 23, 0, tzinfo=UTC))
+
+    assert freshness_cutoff(WEEKLY, REPORT_DAY) == date(2026, 7, 13)
+    assert not is_stale(edge, WEEKLY, REPORT_DAY)
+    assert exclusion_reason(edge, WEEKLY, report_date=REPORT_DAY) is None
+
+
+def test_an_article_one_day_past_the_cutoff_is_stale() -> None:
+    old = candidate("old", published_at=datetime(2026, 7, 12, 23, 0, tzinfo=UTC))
+
+    assert is_stale(old, WEEKLY, REPORT_DAY)
+    assert exclusion_reason(old, WEEKLY, report_date=REPORT_DAY) == EXCLUDED_STALE
+
+
+def test_a_high_scoring_month_old_article_is_excluded_and_counted() -> None:
+    """The 2026-07-27 report led with an article nearly a month old. Score is
+    not a defence: the brief's job is keeping the reader current."""
+    pool = [
+        candidate("today", final_score=0.60, published_at=NOW),
+        candidate("ancient", final_score=0.99, published_at=NOW - timedelta(days=27)),
+    ]
+
+    selection = select_articles(pool, WEEKLY, report_date=REPORT_DAY)
+
+    assert ids(selection) == ["today"]
+    assert selection.reason_counts == {EXCLUDED_STALE: 1}
+
+
+def test_an_undated_article_falls_back_to_when_it_was_discovered() -> None:
+    """Without the fallback an undated article would be eligible forever, which
+    is the exact failure the gate exists for."""
+    seen_today = Candidate(
+        article_id="seen-today",
+        source_id="source-a",
+        canonical_url="https://example.test/seen-today",
+        relevance=0.9,
+        final_score=0.9,
+        published_at=None,
+        discovered_at=datetime(2026, 7, 19, 8, 0, tzinfo=UTC),
+    )
+    seen_long_ago = Candidate(
+        article_id="seen-long-ago",
+        source_id="source-b",
+        canonical_url="https://example.test/seen-long-ago",
+        relevance=0.9,
+        final_score=0.9,
+        published_at=None,
+        discovered_at=datetime(2026, 6, 1, 8, 0, tzinfo=UTC),
+    )
+
+    selection = select_articles([seen_today, seen_long_ago], WEEKLY, report_date=REPORT_DAY)
+
+    assert ids(selection) == ["seen-today"]
+    assert selection.reason_counts == {EXCLUDED_STALE: 1}
+
+
+def test_publication_date_wins_over_the_discovery_fallback() -> None:
+    """An old post discovered today is still an old post."""
+    late_find = Candidate(
+        article_id="late-find",
+        source_id="source-a",
+        canonical_url="https://example.test/late-find",
+        relevance=0.9,
+        final_score=0.9,
+        published_at=datetime(2026, 5, 1, tzinfo=UTC),
+        discovered_at=datetime(2026, 7, 20, tzinfo=UTC),
+    )
+    assert is_stale(late_find, WEEKLY, REPORT_DAY)
+
+
+def test_an_article_with_no_date_at_all_is_stale() -> None:
+    """"No idea when this is from" is not a reason to lead today's reading."""
+    assert is_stale(candidate("nowhere", published_at=None), WEEKLY, REPORT_DAY)
+
+
+def test_a_naive_article_date_is_read_as_utc_by_the_gate() -> None:
+    """The application stores naive UTC (spec 9.1)."""
+    naive = candidate("naive", published_at=datetime(2026, 7, 13, 1, 0))
+    assert not is_stale(naive, WEEKLY, REPORT_DAY)
+
+
+def test_a_missing_summary_is_reported_before_staleness() -> None:
+    both = candidate("both", has_summary=False, published_at=datetime(1999, 1, 1, tzinfo=UTC))
+    assert exclusion_reason(both, WEEKLY, report_date=REPORT_DAY) == EXCLUDED_NO_SUMMARY
+
+
+def test_staleness_is_reported_before_a_low_score() -> None:
+    """Too old is a fact about the article; too weak is a judgement about it."""
+    editorial = Editorial(
+        minimum_relevance=0.55, minimum_final_score=0.58, max_article_age_days=7
+    )
+    both = candidate(
+        "both", relevance=0.1, final_score=0.1, published_at=datetime(1999, 1, 1, tzinfo=UTC)
+    )
+    assert exclusion_reason(both, editorial, report_date=REPORT_DAY) == EXCLUDED_STALE
+
+
+def test_a_longer_window_readmits_an_article_the_default_would_drop() -> None:
+    old = candidate("old", published_at=NOW - timedelta(days=20))
+    generous = Editorial(minimum_relevance=0.0, minimum_final_score=0.0, max_article_age_days=30)
+
+    assert is_stale(old, WEEKLY, REPORT_DAY)
+    assert not is_stale(old, generous, REPORT_DAY)
+
+
+def test_without_a_report_date_the_gate_does_not_run() -> None:
+    """The selector owns no clock, so a caller with no report date gets the
+    pre-freshness behaviour rather than a silently invented "today"."""
+    ancient = candidate("ancient", published_at=datetime(1999, 1, 1, tzinfo=UTC))
+
+    assert exclusion_reason(ancient, WEEKLY) is None
+    assert ids(select_articles([ancient], WEEKLY)) == ["ancient"]
+
+
 def test_a_duplicate_canonical_url_keeps_the_higher_ranked_row() -> None:
     """Spec 11.13: "no duplicate canonical URLs"."""
     shared = "https://example.test/same"
@@ -304,16 +431,16 @@ def test_the_word_budget_stops_the_fill() -> None:
         maximum_articles=100,
         maximum_articles_per_topic=100,
         minimum_distinct_sources=0,
-        report_word_budget=400,  # 400 - max(80, 100) = 300 words of articles
+        report_word_budget=400,  # 400 - max(80, 400/8) = 320 words of articles
     )
-    pool = [candidate(f"a{i}", final_score=1 - i / 100, words=200) for i in range(4)]
+    pool = [candidate(f"a{i}", final_score=1 - i / 100, words=100) for i in range(4)]
 
     selection = select_articles(pool, editorial)
 
-    assert selection.word_budget == 300
-    assert ids(selection) == ["a0"]
-    assert selection.allocated_words == 200
-    assert selection.reason_counts == {EXCLUDED_WORD_BUDGET: 3}
+    assert selection.word_budget == 320
+    assert ids(selection) == ["a0", "a1", "a2"]
+    assert selection.allocated_words == 300
+    assert selection.reason_counts == {EXCLUDED_WORD_BUDGET: 1}
 
 
 def test_the_fill_pass_keeps_going_past_an_article_that_does_not_fit() -> None:
@@ -325,18 +452,18 @@ def test_the_fill_pass_keeps_going_past_an_article_that_does_not_fit() -> None:
         maximum_articles=100,
         maximum_articles_per_topic=100,
         minimum_distinct_sources=0,
-        report_word_budget=400,  # 300 words of articles
+        report_word_budget=280,  # 280 - max(80, 35) = 200 words of articles
     )
     pool = [
-        candidate("big-1", final_score=0.99, words=200),
-        candidate("big-2", final_score=0.98, words=200),
+        candidate("big-1", final_score=0.99, words=120),
+        candidate("big-2", final_score=0.98, words=120),
         candidate("small", final_score=0.97, words=50),
     ]
 
     selection = select_articles(pool, editorial)
 
     assert ids(selection) == ["big-1", "small"]
-    assert selection.allocated_words == 250
+    assert selection.allocated_words == 170
 
 
 def test_the_top_ranked_article_is_selected_even_if_it_blows_the_budget() -> None:
@@ -559,13 +686,26 @@ def test_the_same_input_always_produces_the_same_selection() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_the_connective_reserve_is_a_quarter_with_a_floor() -> None:
-    assert connective_word_reserve(900) == 225
+def test_the_connective_reserve_is_an_eighth_with_a_floor() -> None:
+    """An eighth since 2026-07-27: the connective prose is two sentences and a
+    line per section, and every word of it displaces an article."""
+    assert connective_word_reserve(1600) == 200
     assert connective_word_reserve(100) == constants.MINIMUM_CONNECTIVE_WORDS
 
 
 def test_the_article_budget_is_what_is_left_over() -> None:
-    assert article_word_budget(Editorial(report_word_budget=900)) == 675
+    assert article_word_budget(Editorial(report_word_budget=1600)) == 1400
+
+
+def test_the_default_budget_buys_a_dozen_or_more_dense_articles() -> None:
+    """The 2026-07-27 feedback in one assertion: "4 articles is too small of a
+    set". A typical dense entry is 80-120 words, and the article cap has to be
+    reachable rather than decorative."""
+    editorial = Editorial()
+    typical = allocated_words_for(100)
+
+    assert article_word_budget(editorial) // typical >= 12
+    assert editorial.maximum_articles >= 12
 
 
 def test_the_article_budget_never_goes_below_one_article() -> None:
@@ -574,10 +714,16 @@ def test_the_article_budget_never_goes_below_one_article() -> None:
 
 
 def test_the_models_word_estimate_is_clamped_both_ways() -> None:
-    """Spec 11.11 documents 40-200 but nothing enforces it at the boundary."""
+    """Spec 11.11 documents a range but nothing enforces it at the boundary.
+
+    The ceiling also re-bases the estimates stored under `article-summary-v1`,
+    which were made against the old roomier entry format: a summary claiming 200
+    words now costs one dense entry's worth of budget, not two.
+    """
     assert allocated_words_for(5) == constants.MINIMUM_ARTICLE_REPORT_WORDS
     assert allocated_words_for(5_000) == constants.MAXIMUM_ARTICLE_REPORT_WORDS
-    assert allocated_words_for(120) == 120
+    assert allocated_words_for(200) == constants.MAXIMUM_ARTICLE_REPORT_WORDS
+    assert allocated_words_for(100) == 100
 
 
 def test_the_synthesis_prompt_reserves_exactly_what_the_selector_holds_back(

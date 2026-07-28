@@ -28,13 +28,18 @@ Both passes enforce the same three caps (`maximum_articles`,
 `maximum_articles_per_topic`, and the word budget), and the selected set is
 re-sorted into rank order at the end, so the diversity pass changes *which*
 articles appear, never the order they appear in.
+
+One rule here is not in spec 11.13 and was added on 2026-07-27: the freshness
+gate (`is_stale`). Publication date used to matter only as a tie-breaker, which
+left a high-scoring month-old article free to win a place in today's briefing.
+See `editorial.max_article_age_days`.
 """
 
 from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, timedelta
 
 from blogbrief import constants
 from blogbrief.config import Editorial
@@ -42,6 +47,7 @@ from blogbrief.config import Editorial
 # Exclusion reasons. Spec 16.2 requires logging "selection counts and exclusion
 # reasons", so every eligible-but-unselected article carries one of these.
 EXCLUDED_NO_SUMMARY = "no_summary"
+EXCLUDED_STALE = "stale"
 EXCLUDED_BELOW_MINIMUM_RELEVANCE = "below_minimum_relevance"
 EXCLUDED_BELOW_MINIMUM_FINAL_SCORE = "below_minimum_final_score"
 EXCLUDED_DUPLICATE_URL = "duplicate_canonical_url"
@@ -51,6 +57,7 @@ EXCLUDED_WORD_BUDGET = "word_budget"
 
 EXCLUSION_REASONS: tuple[str, ...] = (
     EXCLUDED_NO_SUMMARY,
+    EXCLUDED_STALE,
     EXCLUDED_BELOW_MINIMUM_RELEVANCE,
     EXCLUDED_BELOW_MINIMUM_FINAL_SCORE,
     EXCLUDED_DUPLICATE_URL,
@@ -84,6 +91,15 @@ class Candidate:
     final_score: float
     primary_topic: str = ""
     published_at: datetime | None = None
+    discovered_at: datetime | None = None
+    """When BlogBrief first saw the article. The freshness gate's fallback.
+
+    Only a fallback: `published_at` is the article's own date and is what the
+    reader means by "how old is this". `discovered_at` exists here so an
+    *undated* article is not immortal -- without it, a feed that omits dates
+    would leave its items eligible forever, which is the failure the gate is
+    for.
+    """
     estimated_report_words: int = constants.MINIMUM_ARTICLE_REPORT_WORDS
     has_summary: bool = True
 
@@ -96,6 +112,21 @@ class Candidate:
     def allocated_words(self) -> int:
         """This article's cost against the word budget (spec 11.13)."""
         return allocated_words_for(self.estimated_report_words)
+
+    @property
+    def article_date(self) -> date | None:
+        """The date the freshness gate judges, or `None` when there is none.
+
+        `published_at` first, then `discovered_at`. A naive timestamp is read as
+        UTC, matching how the application stores them (spec 9.1), so the answer
+        does not depend on the accident of which rows carry tzinfo.
+        """
+        for value in (self.published_at, self.discovered_at):
+            if value is None:
+                continue
+            aware = value if value.tzinfo is not None else value.replace(tzinfo=UTC)
+            return aware.astimezone(UTC).date()
+        return None
 
 
 @dataclass(frozen=True)
@@ -230,16 +261,57 @@ def rank_candidates(candidates: Iterable[Candidate]) -> tuple[Candidate, ...]:
 # ---------------------------------------------------------------------------
 
 
-def exclusion_reason(candidate: Candidate, editorial: Editorial) -> str | None:
+def freshness_cutoff(editorial: Editorial, report_date: date) -> date:
+    """The oldest article date this report may still carry.
+
+    Inclusive: an article dated exactly on the cutoff is the seventh day of a
+    seven-day window and belongs in it.
+    """
+    return report_date - timedelta(days=max(1, editorial.max_article_age_days))
+
+
+def is_stale(candidate: Candidate, editorial: Editorial, report_date: date) -> bool:
+    """Is this article too old for a report dated `report_date`?
+
+    The pool is every `summarized` article no earlier report claimed, which
+    accumulates across days with nothing to age it out (`scoring.selection`).
+    Without this the report can lead with a month-old post purely because it
+    scored well, and the whole point of a daily briefing is the opposite.
+
+    An article with neither a publication date nor a discovery timestamp is
+    treated as stale rather than as fresh: "we have no idea when this is from"
+    is not a reason to put it at the top of today's reading.
+    """
+    day = candidate.article_date
+    if day is None:
+        return True
+    return day < freshness_cutoff(editorial, report_date)
+
+
+def exclusion_reason(
+    candidate: Candidate, editorial: Editorial, *, report_date: date | None = None
+) -> str | None:
     """Why this candidate is ineligible, or `None` when it is eligible.
 
     Spec 11.12: eligible when `relevance >= minimum_relevance` **and**
     `final_score >= minimum_final_score` **and** a valid summary exists. The
     missing summary is checked first because it is a data problem rather than
-    an editorial judgement, and saying so is more useful in a log.
+    an editorial judgement, and saying so is more useful in a log; freshness
+    comes next, because "too old to report" is a fact about the article and not
+    a judgement about its quality.
+
+    Args:
+        report_date: The date of the report being generated, which is what
+            `editorial.max_article_age_days` is measured back from. `None`
+            disables the freshness gate -- the selector owns no clock, so a
+            caller with no report date in hand (an ad-hoc ranking, a unit test
+            about the caps) gets the pre-freshness behaviour rather than a
+            silently invented "today".
     """
     if not candidate.has_summary:
         return EXCLUDED_NO_SUMMARY
+    if report_date is not None and is_stale(candidate, editorial, report_date):
+        return EXCLUDED_STALE
     if candidate.relevance < editorial.minimum_relevance:
         return EXCLUDED_BELOW_MINIMUM_RELEVANCE
     if candidate.final_score < editorial.minimum_final_score:
@@ -248,7 +320,10 @@ def exclusion_reason(candidate: Candidate, editorial: Editorial) -> str | None:
 
 
 def eligible_candidates(
-    candidates: Iterable[Candidate], editorial: Editorial
+    candidates: Iterable[Candidate],
+    editorial: Editorial,
+    *,
+    report_date: date | None = None,
 ) -> tuple[tuple[Candidate, ...], tuple[Exclusion, ...]]:
     """Rank, then keep the eligible ones, dropping duplicate canonical URLs.
 
@@ -262,7 +337,7 @@ def eligible_candidates(
     seen_urls: set[str] = set()
 
     for candidate in rank_candidates(candidates):
-        reason = exclusion_reason(candidate, editorial)
+        reason = exclusion_reason(candidate, editorial, report_date=report_date)
         if reason is not None:
             excluded.append(Exclusion(candidate.article_id, reason))
             continue
@@ -321,7 +396,12 @@ class _Fill:
         return True
 
 
-def select_articles(candidates: Sequence[Candidate], editorial: Editorial) -> Selection:
+def select_articles(
+    candidates: Sequence[Candidate],
+    editorial: Editorial,
+    *,
+    report_date: date | None = None,
+) -> Selection:
     """Spec 11.13's deterministic selection over already-scored candidates.
 
     Args:
@@ -329,16 +409,19 @@ def select_articles(candidates: Sequence[Candidate], editorial: Editorial) -> Se
             may report. Order is irrelevant -- the first thing that happens is
             spec 11.13's sort.
         editorial: Supplies the thresholds and every cap: `minimum_relevance`,
-            `minimum_final_score`, `maximum_articles`,
+            `minimum_final_score`, `max_article_age_days`, `maximum_articles`,
             `maximum_articles_per_topic`, `minimum_distinct_sources`, and
             `report_word_budget`.
+        report_date: The date the report is for, which the freshness gate
+            measures `max_article_age_days` back from. `None` leaves the gate
+            off; see `exclusion_reason`.
 
     Returns:
         A `Selection` whose `selected` is in rank order (spec 11.13's chain,
         *not* the order the two passes happened to take them in) and whose
         `excluded` carries one reason per unselected candidate.
     """
-    eligible, excluded = eligible_candidates(candidates, editorial)
+    eligible, excluded = eligible_candidates(candidates, editorial, report_date=report_date)
     budget = article_word_budget(editorial)
     fill = _Fill(editorial=editorial, budget=budget)
 
@@ -392,6 +475,7 @@ __all__ = [
     "EXCLUDED_BELOW_MINIMUM_RELEVANCE",
     "EXCLUDED_DUPLICATE_URL",
     "EXCLUDED_NO_SUMMARY",
+    "EXCLUDED_STALE",
     "EXCLUDED_TOPIC_CAP",
     "EXCLUDED_WORD_BUDGET",
     "EXCLUSION_REASONS",
@@ -405,6 +489,8 @@ __all__ = [
     "connective_word_reserve",
     "eligible_candidates",
     "exclusion_reason",
+    "freshness_cutoff",
+    "is_stale",
     "rank_candidates",
     "select_articles",
     "sort_key",

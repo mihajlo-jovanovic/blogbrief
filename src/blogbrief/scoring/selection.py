@@ -189,6 +189,10 @@ def load_candidates(
                 final_score=compute_final_score(dimensions, config.editorial),
                 primary_topic=_primary_topic(summary, score),
                 published_at=row.published_at,
+                # The freshness gate's fallback for a feed that gave no date
+                # (`selector.Candidate.discovered_at`). Not null in the schema,
+                # so every candidate has *some* date and none is immortal.
+                discovered_at=row.discovered_at,
                 estimated_report_words=(
                     summary.estimated_report_words
                     if summary is not None
@@ -225,7 +229,8 @@ def select_for_report(
             to be the date the render stage will use, or the two stages disagree
             about which report is being replaced -- which is why both agents
             take the same `report_date` parameter and `build_root_agent` hands
-            them the same value.
+            them the same value. It is also the anchor
+            `editorial.max_article_age_days` is measured back from.
         force: Spec 14.3's `--force`, which reopens every `reported` article
             rather than only the ones no earlier report claims.
         eligible_states: Overrides the state filter, following the house pattern
@@ -242,7 +247,9 @@ def select_for_report(
     candidates, unscored = load_candidates(
         session, config=config, report_date=report_date, eligible_states=states
     )
-    selection = select_articles(candidates, config.editorial)
+    # `report_date` is the freshness anchor as well as the dedup anchor: the
+    # selector measures `editorial.max_article_age_days` back from it.
+    selection = select_articles(candidates, config.editorial, report_date=report_date)
 
     _logger.info(
         "selection: %d candidate(s) -> %d selected across %d source(s) and %d topic(s), "

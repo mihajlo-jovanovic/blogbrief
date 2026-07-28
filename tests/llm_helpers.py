@@ -168,18 +168,21 @@ def summarize_article(
         )
         upsert_article_summary(
             session,
+            # Shaped like `article-summary-v2` output: `summary` is one framing
+            # sentence, `technical_details` are bullet-length, and
+            # `why_it_matters` is the clause that renders as the last bullet.
             ArticleSummary(
                 article_id=article_id,
                 primary_topic=primary_topic,
                 key_takeaway=key_takeaway or f"Takeaway for {article_id}.",
-                summary=summary or f"A deterministic summary for {article_id}.",
+                summary=summary or f"A deterministic one-sentence summary of {article_id}.",
                 why_it_matters=(
-                    why_it_matters or "It changes how a practitioner would proceed."
+                    why_it_matters or "It changes how a practitioner would proceed"
                 ),
                 technical_details=list(
                     technical_details
                     if technical_details is not None
-                    else [f"detail for {article_id}"]
+                    else [f"detail for {article_id}", f"tradeoff for {article_id}"]
                 ),
                 estimated_report_words=estimated_report_words,
             ),

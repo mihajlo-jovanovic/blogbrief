@@ -68,7 +68,12 @@ what the synthesis stage happened to write for a day with nothing in it.
 
 @dataclass(frozen=True)
 class ReportArticle:
-    """One article as the report renders it. No scores (spec 12)."""
+    """One article as the report renders it. No scores (spec 12).
+
+    The rendered entry is a linked heading, `summary` as one framing sentence,
+    and `bullets`. The field names still match `article_summaries`' columns;
+    `bullets` is the composition the template actually consumes.
+    """
 
     article_id: str
     title: str
@@ -80,11 +85,40 @@ class ReportArticle:
     allocated_words: int = constants.MINIMUM_ARTICLE_REPORT_WORDS
 
     @property
-    def words(self) -> int:
-        """The prose this article contributes to the report's word count."""
-        return _count_words(
-            self.summary, self.why_it_matters, self.key_takeaway, *self.technical_details
-        )
+    def bullets(self) -> tuple[str, ...]:
+        """The entry's bullet list: the facts, then the consequence.
+
+        `why_it_matters` goes last rather than into a labelled paragraph of its
+        own -- the 2026-07-27 feedback asked for "less verbose prose and more
+        dense information", and a one-line "Why it matters:" paragraph under
+        every entry was the most repetitive prose in the report. Putting it last
+        also guarantees every entry has at least one bullet, so a commentary
+        piece with no hard facts still renders as an entry and not as a naked
+        heading.
+        """
+        consequence = self.why_it_matters.strip()
+        facts = [item for item in self.technical_details if item.strip()]
+        room = constants.MAX_ARTICLE_BULLETS - (1 if consequence else 0)
+        items = facts[: max(room, 0)]
+        if consequence:
+            items.append(consequence)
+        return tuple(items)
+
+    @property
+    def entry_words(self) -> int:
+        """Words contributed when this renders as a full entry, under a section."""
+        return _count_words(self.summary, *self.bullets)
+
+    @property
+    def mention_words(self) -> int:
+        """Words contributed when this renders as a "Worth noting" one-liner.
+
+        The two are counted separately because an article renders as one or the
+        other, never both, and counting all of every field would inflate the
+        reading time by a sentence per article -- which at fifteen articles is a
+        visible minute of lie in the subtitle.
+        """
+        return _count_words(self.key_takeaway)
 
 
 @dataclass(frozen=True)
@@ -158,12 +192,18 @@ class Report:
         Counted from the content rather than from the rendered file, because
         the rendered file contains the reading time, which is derived from this
         number -- counting the output would make it circular. Headings, links,
-        and the footer are chrome and are not counted.
+        and the footer are chrome and are not counted, and an article is counted
+        as whichever of its two shapes it was actually rendered in.
         """
-        return _count_words(
-            self.key_themes,
-            *(section.overview for section in self.sections),
-        ) + sum(article.words for article in self.articles)
+        return (
+            _count_words(self.key_themes, *(section.overview for section in self.sections))
+            + sum(
+                article.entry_words
+                for section in self.sections
+                for article in section.articles
+            )
+            + sum(article.mention_words for article in self.worth_noting)
+        )
 
     @property
     def reading_minutes(self) -> int:
@@ -252,7 +292,10 @@ def load_report_articles(
             title=sanitize_title(row.title),
             # Spec 12: "Links MUST point to original article URLs."
             url=row.original_url,
-            summary=_paragraph(summary.summary),
+            # One line, not a paragraph: `summary` is the entry's single
+            # framing sentence now, and rows written under `article-summary-v1`
+            # hold multi-sentence prose that must still render as one block.
+            summary=_oneline(summary.summary),
             why_it_matters=_oneline(summary.why_it_matters),
             key_takeaway=_oneline(summary.key_takeaway),
             technical_details=tuple(

@@ -200,6 +200,41 @@ def test_the_llm_and_processing_timeouts_are_separate_knobs(tmp_path: Path) -> N
     assert config.processing.request_timeout_seconds != config.llm.request_timeout_seconds
 
 
+def test_the_freshness_window_defaults_to_the_backfill_window(tmp_path: Path) -> None:
+    """`_VALID_YAML` predates `max_article_age_days`, which is the point: an
+    existing sources.yaml must inherit the gate without being edited."""
+    config = load_config(_write(tmp_path, _VALID_YAML))
+
+    assert config.editorial.max_article_age_days == 7
+    assert config.editorial.max_article_age_days == config.processing.initial_backfill_days
+
+
+def test_load_config_rejects_a_freshness_window_shorter_than_a_day(tmp_path: Path) -> None:
+    """Zero or less is "no report today" spelled as a configuration value."""
+    for value in (0, -3):
+        broken = f"version: 1\neditorial:\n  max_article_age_days: {value}\n"
+        with pytest.raises(ConfigValidationError) as excinfo:
+            load_config(_write(tmp_path, broken))
+
+        assert any(
+            "editorial.max_article_age_days must be at least 1" in error
+            for error in excinfo.value.errors
+        )
+
+
+def test_the_capacity_defaults_describe_a_dozen_or_more_dense_articles(
+    tmp_path: Path,
+) -> None:
+    """The 2026-07-27 feedback: "4 articles is too small of a set ... less
+    verbose prose and more dense information"."""
+    editorial = load_config(_write(tmp_path, "version: 1\n")).editorial
+
+    assert editorial.report_word_budget == 1600
+    assert editorial.maximum_articles == 15
+    assert editorial.maximum_articles_per_topic == 5
+    assert editorial.minimum_distinct_sources == 3
+
+
 def test_load_config_extra_field_rejected(tmp_path: Path) -> None:
     broken = "version: 1\nnot_a_real_top_level_field: true\n"
     with pytest.raises(ConfigValidationError):

@@ -5,6 +5,12 @@
   11.15 requires it: "Render the final file using Jinja2. The LLM MUST NOT
   generate final Markdown syntax."
 
+  An article entry is deliberately three lines of structure: a linked heading,
+  one framing sentence, and the bullets. The link lives in the heading rather
+  than on a "Read the original" line of its own -- with 12-15 entries that line
+  was two lines of chrome per article and the reader has to reach the heading
+  anyway. `report.render.ReportArticle.bullets` explains what the bullets are.
+
   The environment sets `trim_blocks` and `lstrip_blocks`, so a `{% ... %}` line
   contributes no whitespace of its own and every blank line below is
   deliberate. The footer's two trailing spaces are Markdown hard line breaks --
@@ -30,21 +36,15 @@ _{{ report.subtitle }}_
 {% endif %}
 {% for article in section.articles %}
 
-### {{ article.title }}
+### [{{ article.title | link_text }}]({{ article.url }})
 
 {{ article.summary }}
+{% if article.bullets %}
 
-**Why it matters:** {{ article.why_it_matters }}
-{% if article.technical_details %}
-
-**Technical details:**
-
-{% for detail in article.technical_details %}
-- {{ detail }}
+{% for bullet in article.bullets %}
+- {{ bullet }}
 {% endfor %}
 {% endif %}
-
-[Read the original]({{ article.url }})
 {% endfor %}
 {% endfor %}
 {% if report.worth_noting %}

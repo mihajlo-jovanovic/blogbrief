@@ -209,13 +209,34 @@ RETRYABLE_ERROR_CODES: frozenset[str] = frozenset(
 # Selection and report rendering (spec 11.13, 11.15, 12)
 # ---------------------------------------------------------------------------
 
+# Default `editorial.max_article_age_days`: how old an article's own date may be,
+# relative to the date of the report being generated, and still be selectable.
+#
+# Ingestion is bounded (`processing.initial_backfill_days`, and thereafter
+# discovered-since-last-run) but *selection* was not: every `summarized` article
+# stays in the candidate pool until some report claims it, so a high-scoring
+# post accumulates across days and can surface weeks later. The 2026-07-27
+# report did exactly that with an article nearly a month old. The briefing's
+# purpose is keeping the reader current, so selection gets its own cutoff, set
+# to the same window ingestion backfills over.
+DEFAULT_MAX_ARTICLE_AGE_DAYS = 7
+
 # Bounds applied to the model's `estimated_report_words` before it is used as a
 # word-budget cost or stored as `report_items.allocated_words`. Spec 11.11's
-# schema *describes* the range ("between 40 and 200") but nothing enforces it,
-# and one article claiming 5,000 words would consume the whole report budget by
-# itself. Clamping keeps spec 11.13's budget arithmetic meaningful.
-MINIMUM_ARTICLE_REPORT_WORDS = 40
-MAXIMUM_ARTICLE_REPORT_WORDS = 200
+# schema *describes* a range but nothing enforces it, and one article claiming
+# 5,000 words would consume the whole report budget by itself. Clamping keeps
+# spec 11.13's budget arithmetic meaningful.
+#
+# The band was 40-200 through M6, when an entry was a prose paragraph plus a
+# "Why it matters" paragraph plus a details list. The 2026-07-27 feedback
+# ("less verbose prose and more dense information") replaced that with one
+# framing sentence plus 2-4 bullets, which lands at 80-120 words; the ceiling
+# comes down to match. Lowering it here is also what re-bases the summaries
+# already stored under `article-summary-v1`, whose estimates were made against
+# the old, roomier format -- they clamp into the new band automatically instead
+# of each claiming two dense entries' worth of budget.
+MINIMUM_ARTICLE_REPORT_WORDS = 30
+MAXIMUM_ARTICLE_REPORT_WORDS = 120
 
 # Divisor for the share of `editorial.report_word_budget` reserved for the
 # synthesized connective prose (headline, key themes, section overviews) rather
@@ -223,8 +244,22 @@ MAXIMUM_ARTICLE_REPORT_WORDS = 200
 # The synthesis prompt tells the model the same number, from the same helper
 # (`scoring.selector.connective_word_reserve`), so the budget the selector
 # spends and the budget the model is asked to respect cannot drift apart.
-CONNECTIVE_WORDS_DIVISOR = 4
+#
+# An eighth, not a quarter: the connective prose is now a two-sentence "Key
+# themes" opener and a one-or-two-sentence overview per section. A quarter of a
+# 1,600-word budget would be 400 words of editorial voice in a report whose
+# whole point is density, and every one of those words is taken from an article
+# that would otherwise fit.
+CONNECTIVE_WORDS_DIVISOR = 8
 MINIMUM_CONNECTIVE_WORDS = 80
+
+# Bullets rendered under one article entry, and the share of them the model
+# supplies as `technical_details` (`report.render.ReportArticle.bullets` appends
+# `why_it_matters` as the last one, so the two numbers differ by exactly one).
+# Four is the ceiling the 2026-07-27 feedback implies: past that an entry stops
+# being a briefing item and starts being the article.
+MAX_ARTICLE_BULLETS = 4
+MAX_TECHNICAL_DETAIL_BULLETS = MAX_ARTICLE_BULLETS - 1
 
 # Reading speed used for the report's "approximately N minutes" subtitle
 # (spec 12). Two hundred words per minute is the usual figure for prose on a
