@@ -83,16 +83,25 @@ LLM_CALL_STATUS_FAILED = "failed"
 # accepted -- it is still reachable through ADK's `LiteLlm` model class, and
 # retiring the value would invalidate every existing `sources.yaml`.
 #
-# The value is a label, not a dispatch key: which implementation is used is
-# decided by the model *string* (`llm.classification_model` and friends) via
-# ADK's `LLMRegistry`. This field's only job is to be stored on
+# The value is mostly a label, not a dispatch key: which implementation is
+# used is decided by the model *string* (`llm.classification_model` and
+# friends) via ADK's `LLMRegistry`. This field's only job is to be stored on
 # `article_scores.provider`, `article_summaries.provider`, and
 # `llm_calls.provider` (spec 9.2), so a stored score says which vendor produced
-# it.
+# it. `anthropic` is the exception: the registry's `claude-*` patterns resolve
+# to the Vertex-backed `Claude` class, so `model_for` dispatches this provider
+# explicitly to the direct Anthropic API implementation
+# (`llm/anthropic_direct.py`), for local runs authenticated by
+# `ANTHROPIC_API_KEY`.
 LLM_PROVIDER_GOOGLE = "google"
 LLM_PROVIDER_OPENAI = "openai"
+LLM_PROVIDER_ANTHROPIC = "anthropic"
 
-SUPPORTED_LLM_PROVIDERS: tuple[str, ...] = (LLM_PROVIDER_GOOGLE, LLM_PROVIDER_OPENAI)
+SUPPORTED_LLM_PROVIDERS: tuple[str, ...] = (
+    LLM_PROVIDER_GOOGLE,
+    LLM_PROVIDER_OPENAI,
+    LLM_PROVIDER_ANTHROPIC,
+)
 
 # Network
 DEFAULT_ALLOWED_SCHEMES: tuple[str, ...] = ("https", "http")

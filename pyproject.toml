@@ -27,6 +27,7 @@ dependencies = [
     # but the only >=1.5 non-prerelease release (1.13.0) was yanked ("breaks imports") with no
     # replacement stable release published yet. See M0 runbook open questions.
     "opentelemetry-resourcedetector-gcp==1.12.0a0",
+    "anthropic>=0.43.0",
 ]
 
 [project.scripts]

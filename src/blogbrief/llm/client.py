@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -48,7 +49,6 @@ from google.adk.models.base_llm import BaseLlm
 from google.adk.models.llm_request import LlmRequest
 from google.adk.models.llm_response import LlmResponse
 from google.adk.models.registry import LLMRegistry
-from google.genai import errors as genai_errors
 from google.genai import types as genai_types
 from pydantic import BaseModel, ValidationError
 
@@ -142,6 +142,12 @@ def model_for(config: Config, operation: str) -> BaseLlm:
     pass with the three model fields unset (they are only "required" once a run
     actually needs to call the provider), so this is where that debt is
     settled.
+
+    Google models dispatch by model string through the registry (see
+    `resolve_model`). `provider: anthropic` dispatches explicitly instead: the
+    registry's `claude-*` patterns resolve to the Vertex-backed `Claude` class
+    and do not cover Claude 5 model ids, and a local run wants the direct
+    Anthropic API either way.
     """
     field = MODEL_FIELDS.get(operation)
     if field is None:
@@ -157,6 +163,17 @@ def model_for(config: Config, operation: str) -> BaseLlm:
             f"llm.{field} still holds the unresolved placeholder {value.raw!r}; "
             f"export {value.var_name} before running the {operation} stage"
         )
+    if config.llm.provider == constants.LLM_PROVIDER_ANTHROPIC:
+        if not os.environ.get("ANTHROPIC_API_KEY"):
+            raise LLMConfigurationError(
+                "llm.provider is 'anthropic' but ANTHROPIC_API_KEY is not set; "
+                f"export it before running the {operation} stage"
+            )
+        # Imported here so the `anthropic` package is only required when this
+        # provider is actually selected.
+        from blogbrief.llm.anthropic_direct import AnthropicDirectLlm
+
+        return AnthropicDirectLlm(model=value)
     return resolve_model(value)
 
 
@@ -482,7 +499,10 @@ def classify_provider_error(exc: BaseException) -> LLMError:
         return LLMTimeout(f"the model call timed out: {exc}")
 
     status = getattr(exc, "code", None)
-    if isinstance(exc, genai_errors.APIError) and isinstance(status, int):
+    if not isinstance(status, int):
+        # The anthropic SDK's exceptions carry `status_code`, not `code`.
+        status = getattr(exc, "status_code", None)
+    if isinstance(status, int):
         if status in (401, 403):
             return LLMAuthenticationFailed(f"the provider rejected our credentials (HTTP {status})")
         if status == 429:
