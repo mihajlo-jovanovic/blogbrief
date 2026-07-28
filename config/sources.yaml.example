@@ -52,10 +52,18 @@ editorial:
   minimum_relevance: 0.55
   minimum_final_score: 0.58
   fetch_full_text_threshold: 0.40
-  report_word_budget: 900
-  maximum_articles: 10
-  maximum_articles_per_topic: 4
-  minimum_distinct_sources: 2
+  # Capacity. The brief is a dense scan: one framing sentence and 2-4 bullets
+  # per article, so the budget buys articles rather than paragraphs.
+  # maximum_articles is the cap on how many appear; the word budget is what
+  # decides whether the last few fit.
+  report_word_budget: 1600
+  maximum_articles: 15
+  maximum_articles_per_topic: 5
+  minimum_distinct_sources: 3
+  # Freshness. An article dated before (report date - this many days) is never
+  # selected, however well it scores; undated articles fall back to when
+  # BlogBrief first saw them. Matches processing.initial_backfill_days.
+  max_article_age_days: 7
 
 processing:
   initial_backfill_days: 7

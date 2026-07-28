@@ -286,10 +286,12 @@ deploy/streaming gotchas). Still open:
   the first scheduled week.
 - Sweep spike engines + staging bucket after M0 teardown.
 
-### Product feedback from first real reports (2026-07-27) — future iterations
+### Product feedback from first real reports (2026-07-27) — DELIVERED
 
 Editorial direction from reviewing the first live reports; both change selection/synthesis
-semantics and should be designed deliberately, not patched in passing:
+semantics and should be designed deliberately, not patched in passing. Both are implemented —
+see the "Editorial rework" subsection of LEARNINGS' M6 entry for what shipped and why, including
+the one open item: neither new prompt version has been run against a real model yet.
 
 - **Selection must prefer recent articles.** A test report surfaced an article nearly a month
   old. Ingestion is bounded (`initial_backfill_days`, discovered-since-last-run), but selection

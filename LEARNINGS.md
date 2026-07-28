@@ -497,6 +497,99 @@ builders read `articles.title` straight from the row, so an already-stored pollu
 reaches a model as fenced untrusted data (harmless, and self-correcting once the row is refreshed),
 and `reports/2026-07-27.md` keeps its bad heading as the historical artifact it is.
 
+### Editorial rework: freshness gate and the dense format (2026-07-27)
+
+Two product notes from reading the first live reports (IMPLEMENTATION_PLAN §8), both about *what
+the report is* rather than about a defect. They ship together because they pull against each other:
+one shrinks the pool, the other needs a bigger one.
+
+**1. "A month-old article must not surface, however good its score."** Ingestion has always been
+bounded, but selection was not — the pool is every `summarized` article no earlier report claimed,
+which accumulates across days with nothing to age it out, and `published_at` was only spec 11.13's
+third tie-breaker. New knob `editorial.max_article_age_days` (default **7**, matching
+`processing.initial_backfill_days`), applied in the *pure* selector so it is unit-testable:
+`selector.is_stale` compares the candidate's date against `report_date - max_article_age_days`,
+inclusive at the boundary, and a stale candidate is excluded under a new `stale` reason that lands
+in spec 16.2's counts. Three decisions worth naming:
+
+- **The article's date is `published_at`, falling back to `discovered_at`, and only then stale.**
+  Without the fallback an undated feed's items would be immortal, which is the exact failure the
+  gate exists for; with it, "we have no idea when this is from" still loses to "this is from today".
+- **`report_date` is threaded in, not read from a clock.** `select_articles(..., report_date=None)`
+  leaves the gate off, because the selector owns no clock and inventing a "today" inside a pure
+  function would make it untestable and wrong on a backfill. `scoring.selection` already had the
+  parameter — it is the same anchor the same-day-rerun rule uses.
+- **`stale` is checked after "no summary" and before the score thresholds.** Both of the first two
+  are facts about the article; the thresholds are judgements about it, and a log that says "stale"
+  is more useful than one that says "scored 0.41".
+
+The rank-select integration harness pins `max_article_age_days: 3650`. Its fixtures are dated at a
+fixed `NAIVE_NOW` while the agent defaults to the real "today", so a live default would have turned
+every test in the module into one that expires; the gate gets its own fixture with both ends pinned.
+
+**2. "4 articles is too small of a set ... less verbose prose and more dense information. I can
+always read up on any specific articles for details."** The last run had 46 candidates clear every
+quality gate and die on a 900-word budget. Retuned so capacity is deliberate rather than emergent:
+
+| | before | after |
+|---|---|---|
+| `editorial.report_word_budget` | 900 | **1600** |
+| `editorial.maximum_articles` | 10 | **15** |
+| `editorial.maximum_articles_per_topic` | 4 | **5** |
+| `editorial.minimum_distinct_sources` | 2 | **3** |
+| `MINIMUM/MAXIMUM_ARTICLE_REPORT_WORDS` | 40 / 200 | **30 / 120** |
+| `CONNECTIVE_WORDS_DIVISOR` | 4 | **8** |
+
+That is 1400 words of article budget at ~95 words an entry: the cap binds first, which is what the
+feedback asked for. **No new `maximum_articles_per_report` field was added** — `maximum_articles`
+already *is* that knob, and a synonym would have been two ways to say one thing plus a migration for
+every existing `sources.yaml` under `extra="forbid"`. The connective reserve went from a quarter to
+an eighth for the same reason the entries got shorter: 400 words of editorial voice in a report
+whose point is density is 400 words taken from articles that would otherwise fit.
+
+**Entry format.** A linked `###` heading, one framing sentence, then 2–4 bullets — no
+`**Why it matters:**` paragraph, no `**Technical details:**` subheading, no `[Read the original]`
+line (with fifteen entries that was two lines of chrome apiece, and the reader has to reach the
+heading anyway). `report.render.ReportArticle.bullets` composes them: `technical_details` first,
+`why_it_matters` always last. Putting the consequence in the list rather than beside it is what
+removes the repetitive paragraph *and* guarantees a commentary piece with no hard facts still
+renders as an entry instead of a naked heading.
+
+**Field names survived a format change that made two of them slightly inapt.** `summary` is now one
+sentence and `technical_details` are bullets, but `article_summaries` stores each field in a column
+of the same name, so renaming would have cost an Alembic migration for zero behavioural gain. The
+contracts changed in the prompts and the `Field` descriptions; the columns did not.
+
+**Both prompts bumped, and that is the point of prompt versioning.** `article-summary-v1 → v2`
+(one-sentence `summary`, bullet-length `why_it_matters`, 2–3 dense `technical_details`, new word
+band) and `daily-synthesis-v1 → v2` (tighter `key_themes` and overviews, three-to-five sections
+instead of pairs, an explicit rule against previewing the bullets underneath). `prompt_version` on
+`article_summaries` and `llm_calls` is what keeps v1 rows — long prose, roomy word estimates —
+legible as a different contract rather than as noise.
+
+**`estimated_report_words`: bumped at the source *and* clamped downstream, not rescaled.** The
+number means "words this article deserves in the digest", and the digest changed, so the honest fix
+is to ask for the new band (30–120) in `article-summary-v2` — free, since that prompt was being
+rewritten anyway. Rescaling in `allocated_words_for` was the alternative and is worse: it would have
+left the prompt lying to the model and put a magic conversion factor in the budget arithmetic. The
+stored v1 rows are handled by lowering `MAXIMUM_ARTICLE_REPORT_WORDS` to 120, which they clamp into
+automatically — a v1 summary claiming 200 words now costs one dense entry's worth of budget instead
+of two, with no migration and no rescale.
+
+**One real bug found on the way through.** `Report.word_count` counted *every* field of every
+article, but an article renders either as a full entry or as a "Worth noting" one-liner, never both.
+At four articles that was noise; at fifteen it is a visible minute of lie in the "approximately N
+minutes" subtitle. Split into `ReportArticle.entry_words` / `mention_words`, counted by placement.
+
+The golden fixture grew from three articles to six across two sections, because a three-article
+golden cannot show whether a dense format survives repetition — which is the only thing that matters
+about it. Suite **786 → 808 passing** (15 skipped, unchanged), ruff clean, mypy unchanged.
+
+**Still to verify: this has not run against a real model.** Both prompt versions are new, and the
+whole change is a judgement about how the output *reads* — exactly the thing `FakeLlm` cannot tell
+us. The first real run under the new format needs the same review the first M6 report got: read the
+file, ask whether it reads well, and expect the bullets in particular to need a prompt pass.
+
 ## M5 — ADK LLM stages (2026-07-26, COMPLETE)
 
 Built the three LLM stages (spec 11.8 classification, 11.11 full-content score + summary, 11.14

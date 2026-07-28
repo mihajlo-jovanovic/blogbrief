@@ -511,7 +511,7 @@ def test_synthesis_records_one_llm_calls_row(harness: Harness) -> None:
     call = synthesis_calls[0]
     assert call.status == constants.LLM_CALL_STATUS_SUCCEEDED
     assert call.article_count == 3
-    assert call.prompt_version == "daily-synthesis-v1"
+    assert call.prompt_version == "daily-synthesis-v2"
     assert call.model == FakeLlm.model_fields["model"].default
     assert call.input_tokens and call.output_tokens
     assert call.latency_ms >= 0

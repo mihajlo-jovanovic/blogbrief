@@ -14,7 +14,7 @@ import asyncio
 import json
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -90,7 +90,15 @@ def harness(tmp_path: Path, application_engine: Engine) -> Harness:
             "maximum_articles": 10,
             "maximum_articles_per_topic": 4,
             "minimum_distinct_sources": 1,
-            "report_word_budget": 900,
+            "report_word_budget": 1600,
+            # The freshness gate is off for the rest of this module. These
+            # tests are about the caps, the thresholds, and cross-run dedup,
+            # and their fixtures are pinned to `llm_helpers.NAIVE_NOW` while
+            # the agents under test default to the real "today" -- so a live
+            # default would quietly turn every one of them into a test that
+            # expires. `test_the_freshness_gate_*` below pins both ends and
+            # exercises the gate properly.
+            "max_article_age_days": 3650,
         },
     )
     factory = sessionmaker(bind=application_engine, expire_on_commit=False)
@@ -158,7 +166,7 @@ def test_the_stage_writes_ranked_selected_ids_and_a_count_summary(harness: Harne
     assert summary["considered"] == 3
     assert summary["selected"] == 3
     assert summary["distinct_topics"] == 3
-    assert summary["word_budget"] == 675
+    assert summary["word_budget"] == 1400
     assert summary["allocated_words"] == 300
     assert summary["excluded"] == {}
 
@@ -299,6 +307,109 @@ def test_the_primary_topic_comes_from_the_stored_summary(harness: Harness) -> No
     # maximum_articles_per_topic is 4 in this harness, so all three survive;
     # what is asserted is that they were bucketed together at all.
     assert state[state_keys.SELECTION]["distinct_topics"] == 1
+
+
+# ---------------------------------------------------------------------------
+# The freshness gate (`editorial.max_article_age_days`, 2026-07-27)
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def weekly(tmp_path: Path, application_engine: Engine) -> Harness:
+    """A harness on the shipped seven-day window, with `report_date` pinned.
+
+    Separate from `harness` because the gate is the one rule that depends on
+    the date the report is *for*, so both ends have to be fixed for the test to
+    mean anything tomorrow.
+    """
+    config = make_llm_config(
+        tmp_path,
+        editorial={
+            "minimum_relevance": 0.55,
+            "minimum_final_score": 0.58,
+            "minimum_distinct_sources": 1,
+            "max_article_age_days": 7,
+        },
+    )
+    factory = sessionmaker(bind=application_engine, expire_on_commit=False)
+    return Harness(
+        config=config,
+        deps=IngestionDependencies(
+            config=config, adapter=FakeIngestionAdapter(), session_factory=factory
+        ),
+        session_factory=factory,
+    )
+
+
+def test_a_stale_article_is_excluded_however_well_it_scores(weekly: Harness) -> None:
+    """The 2026-07-27 defect, end to end: `published_at` used to be a
+    tie-breaker only, so a month-old article outscored today's news."""
+    run_id = seed_run(weekly.session_factory, weekly.config)
+    ids = add_articles(
+        weekly.session_factory,
+        run_id,
+        {"slug": "fresh", "published_at": datetime.combine(TODAY, time(9, 0))},
+        {"slug": "ancient", "published_at": datetime.combine(TODAY - timedelta(days=27), time())},
+    )
+    weekly.summarize(ids[0], relevance=0.60)
+    weekly.summarize(ids[1], relevance=0.99)
+
+    state = drive(
+        RankSelectAgent(deps=weekly.deps, report_date=TODAY),
+        initial_state={state_keys.RUN_ID: run_id},
+        session_id="select-stale",
+    )
+
+    assert state[state_keys.SELECTED_IDS] == [ids[0]]
+    assert state[state_keys.SELECTION]["excluded"] == {selector.EXCLUDED_STALE: 1}
+
+
+def test_an_article_published_exactly_on_the_cutoff_is_still_selected(
+    weekly: Harness,
+) -> None:
+    run_id = seed_run(weekly.session_factory, weekly.config)
+    ids = add_articles(
+        weekly.session_factory,
+        run_id,
+        {"slug": "edge", "published_at": datetime.combine(TODAY - timedelta(days=7), time())},
+        {"slug": "past-it", "published_at": datetime.combine(TODAY - timedelta(days=8), time())},
+    )
+    weekly.summarize(ids[0])
+    weekly.summarize(ids[1])
+
+    state = drive(
+        RankSelectAgent(deps=weekly.deps, report_date=TODAY),
+        initial_state={state_keys.RUN_ID: run_id},
+        session_id="select-cutoff",
+    )
+
+    assert state[state_keys.SELECTED_IDS] == [ids[0]]
+
+
+def test_an_undated_article_is_judged_on_when_it_was_discovered(weekly: Harness) -> None:
+    """`add_articles` stamps `discovered_at` at `llm_helpers.NAIVE_NOW`, which is
+    the day before `TODAY`, so an undated article is fresh -- and stays fresh
+    only as long as its discovery does."""
+    run_id = seed_run(weekly.session_factory, weekly.config)
+    ids = add_articles(weekly.session_factory, run_id, {"slug": "undated"})
+    weekly.summarize(ids[0])
+
+    fresh = drive(
+        RankSelectAgent(deps=weekly.deps, report_date=TODAY),
+        initial_state={state_keys.RUN_ID: run_id},
+        session_id="select-undated-fresh",
+    )
+    assert fresh[state_keys.SELECTED_IDS] == [ids[0]]
+
+    # Same row, a report generated a month later: nothing about the article
+    # changed, but it is no longer news.
+    stale = drive(
+        RankSelectAgent(deps=weekly.deps, report_date=TODAY + timedelta(days=30)),
+        initial_state={state_keys.RUN_ID: run_id},
+        session_id="select-undated-stale",
+    )
+    assert stale[state_keys.SELECTED_IDS] == []
+    assert stale[state_keys.SELECTION]["excluded"] == {selector.EXCLUDED_STALE: 1}
 
 
 # ---------------------------------------------------------------------------

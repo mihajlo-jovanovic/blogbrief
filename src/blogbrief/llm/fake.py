@@ -34,6 +34,7 @@ from google.adk.models.llm_response import LlmResponse
 from google.genai import types as genai_types
 from pydantic import BaseModel, Field, PrivateAttr
 
+from blogbrief import constants
 from blogbrief.schemas import (
     ArticleScore,
     ArticleSummary,
@@ -110,14 +111,17 @@ def _summary_for(article_id: str, title: str) -> ArticleSummary:
         article_id=article_id,
         primary_topic=f"topic-{article_id[:4]}",
         key_takeaway=f"{title} makes one concrete point.",
-        summary=(
-            f"{title} is summarized deterministically by FakeLlm. "
-            "It describes a mechanism, the tradeoff it implies, and the "
-            "consequence for a practitioner."
-        ),
+        # The dense format (2026-07-27): one framing sentence, then bullets.
+        summary=f"{title}, summarized deterministically by FakeLlm.",
         why_it_matters="It changes how a practitioner would approach the problem.",
-        technical_details=[f"detail-{article_id[:4]}"],
-        estimated_report_words=40 + int(120 * _unit("words", article_id)),
+        technical_details=[f"detail-{article_id[:4]}", f"tradeoff-{article_id[:4]}"],
+        estimated_report_words=(
+            constants.MINIMUM_ARTICLE_REPORT_WORDS
+            + int(
+                (constants.MAXIMUM_ARTICLE_REPORT_WORDS - constants.MINIMUM_ARTICLE_REPORT_WORDS)
+                * _unit("words", article_id)
+            )
+        ),
     )
 
 

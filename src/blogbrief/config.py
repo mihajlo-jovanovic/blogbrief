@@ -84,6 +84,17 @@ class Source(BaseModel):
 
 
 class Editorial(BaseModel):
+    """Selection and report-shape knobs (spec 7.2).
+
+    The capacity defaults were retuned on 2026-07-27 after the first live
+    reports: "4 articles is too small of a set ... less verbose prose and more
+    dense information". `report_word_budget` roughly doubled, the per-article
+    allocation halved (`constants.MAXIMUM_ARTICLE_REPORT_WORDS`), and
+    `maximum_articles` became the binding cap rather than a formality -- a
+    12-15 article brief of one framing sentence and a few bullets each, instead
+    of four essays.
+    """
+
     model_config = ConfigDict(extra="forbid")
 
     technical_weight: float = 0.70
@@ -91,10 +102,18 @@ class Editorial(BaseModel):
     minimum_relevance: float = 0.55
     minimum_final_score: float = 0.58
     fetch_full_text_threshold: float = 0.40
-    report_word_budget: int = 900
-    maximum_articles: int = 10
-    maximum_articles_per_topic: int = 4
-    minimum_distinct_sources: int = 2
+    report_word_budget: int = 1600
+    maximum_articles: int = 15
+    maximum_articles_per_topic: int = 5
+    minimum_distinct_sources: int = 3
+    max_article_age_days: int = constants.DEFAULT_MAX_ARTICLE_AGE_DAYS
+    """Freshness cutoff applied at selection time, in days before the report date.
+
+    An article whose own date (its `published_at`, or its discovery timestamp
+    when the feed gave no date) falls before `report_date - max_article_age_days`
+    is ineligible however well it scores. See
+    `constants.DEFAULT_MAX_ARTICLE_AGE_DAYS`.
+    """
 
 
 class Processing(BaseModel):
@@ -318,6 +337,14 @@ def _validate_editorial(editorial: Editorial, errors: list[str]) -> None:
         errors.append(
             "editorial.minimum_distinct_sources must be non-negative, got "
             f"{editorial.minimum_distinct_sources}"
+        )
+    # Zero would make every article stale except ones dated on the report date
+    # itself, and a negative value would exclude the whole pool -- both are
+    # "no report today" spelled as a configuration value.
+    if editorial.max_article_age_days < 1:
+        errors.append(
+            "editorial.max_article_age_days must be at least 1, got "
+            f"{editorial.max_article_age_days}"
         )
 
 

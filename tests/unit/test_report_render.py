@@ -36,10 +36,10 @@ def article(article_id: str = "a1", **overrides: object) -> ReportArticle:
         "title": "Chunking is the whole game",
         "url": "https://blog.example.test/chunking",
         "summary": "Sentence-window retrieval beat fixed-size splitting by eleven points.",
-        "why_it_matters": "It changes how a practitioner would build a retrieval index.",
+        "why_it_matters": "It changes how a practitioner would build a retrieval index",
         "key_takeaway": "Chunking dominates retrieval quality.",
         "technical_details": ("Recall went from 61% to 72%",),
-        "allocated_words": 120,
+        "allocated_words": 110,
     }
     data.update(overrides)
     return ReportArticle(**data)  # type: ignore[arg-type]
@@ -80,36 +80,56 @@ def test_the_report_has_the_specs_headings_in_the_specs_order() -> None:
         "# Daily Blog Brief — July 20, 2026",
         "## Key themes",
         "## Retrieval systems",
-        "### Chunking is the whole game",
+        "### [Chunking is the whole game](https://blog.example.test/chunking)",
         f"## {WORTH_NOTING_SECTION}",
     ]
 
 
-def test_an_article_renders_summary_then_why_it_matters_then_details_then_link() -> None:
+def test_an_entry_is_a_linked_heading_a_framing_sentence_and_bullets() -> None:
+    """The dense format (2026-07-27): no labelled paragraphs, no separate link
+    line, and the consequence folded in as the last bullet."""
     rendered = render_markdown(report())
 
-    assert "**Why it matters:** It changes how a practitioner" in rendered
-    assert "**Technical details:**\n\n- Recall went from 61% to 72%" in rendered
-    assert "[Read the original](https://blog.example.test/chunking)" in rendered
-    assert rendered.index("**Why it matters:**") < rendered.index("**Technical details:**")
-    assert rendered.index("**Technical details:**") < rendered.index("[Read the original]")
+    assert (
+        "### [Chunking is the whole game](https://blog.example.test/chunking)\n"
+        "\n"
+        "Sentence-window retrieval beat fixed-size splitting by eleven points.\n"
+        "\n"
+        "- Recall went from 61% to 72%\n"
+        "- It changes how a practitioner would build a retrieval index\n"
+    ) in rendered
+    for banished in ("**Why it matters:**", "**Technical details:**", "[Read the original]"):
+        assert banished not in rendered
 
 
-def test_an_article_with_no_technical_details_omits_the_whole_block() -> None:
-    """Spec 11.11: "Keep `technical_details` empty when the article is
-    primarily commentary"."""
+def test_an_article_with_no_technical_details_still_renders_its_consequence() -> None:
+    """A commentary piece has no hard facts and must not render as a bare
+    heading: `why_it_matters` is always the last bullet, so there is always one."""
     rendered = render_markdown(
         report(sections=(ReportSection("Commentary", "", (article(technical_details=()),)),))
     )
-    assert "**Technical details:**" not in rendered
-    assert "**Why it matters:**" in rendered
+    assert "- It changes how a practitioner would build a retrieval index" in rendered
+    assert "- Recall went from 61% to 72%" not in rendered
+
+
+def test_the_bullet_list_is_capped_and_never_drops_the_consequence() -> None:
+    entry = article(
+        technical_details=tuple(f"fact {index}" for index in range(6)),
+        why_it_matters="the consequence",
+    )
+    assert len(entry.bullets) == constants.MAX_ARTICLE_BULLETS
+    assert entry.bullets[0] == "fact 0"
+    assert entry.bullets[-1] == "the consequence"
 
 
 def test_a_section_with_no_overview_still_renders_its_articles() -> None:
     rendered = render_markdown(
         report(sections=(ReportSection("Retrieval systems", "", (article(),)),))
     )
-    assert "## Retrieval systems\n\n### Chunking is the whole game" in rendered
+    assert (
+        "## Retrieval systems\n\n"
+        "### [Chunking is the whole game](https://blog.example.test/chunking)"
+    ) in rendered
 
 
 def test_worth_noting_is_a_link_and_a_one_line_takeaway() -> None:
@@ -178,14 +198,30 @@ def test_the_word_count_ignores_headings_links_and_the_footer() -> None:
                     article(
                         summary="six seven",
                         why_it_matters="eight",
-                        key_takeaway="nine",
-                        technical_details=("ten",),
+                        # Rendered only for a "Worth noting" mention, and this
+                        # article is in a section, so it does not count here.
+                        key_takeaway="not counted",
+                        technical_details=("nine",),
                     ),
                 ),
             ),
         ),
+        worth_noting=(article("a2", key_takeaway="ten"),),
     )
     assert counted.word_count == 10
+
+
+def test_an_article_is_counted_in_the_shape_it_was_rendered_in() -> None:
+    """Counting every field of every article would add a sentence per entry,
+    which at fifteen entries is a visible minute in the subtitle."""
+    entry = article(
+        summary="one two",
+        technical_details=("three",),
+        why_it_matters="four",
+        key_takeaway="five six seven",
+    )
+    assert entry.entry_words == 4
+    assert entry.mention_words == 3
 
 
 def test_the_footer_carries_the_processing_counts() -> None:
@@ -246,7 +282,8 @@ def test_an_empty_report_states_that_nothing_qualified_and_keeps_the_counts() ->
     assert "Articles failed: 2" in rendered
     # None of the article scaffolding appears.
     assert "## Key themes" not in rendered
-    assert "Read the original" not in rendered
+    assert "### " not in rendered
+    assert "\n- " not in rendered
 
 
 # ---------------------------------------------------------------------------
