@@ -39,6 +39,26 @@ dev = [
     "respx>=0.21",
     "ruff>=0.6",
     "mypy>=1.11",
+    # What `deployment/run_eval.py` needs to reach `vertexai.Client(...).evals`
+    # (the managed Gen AI Evaluation Service). Dev-only on purpose: the managed
+    # eval path pulls pandas and friends, and the main `dependencies` list is
+    # what `deploy.py` stages into the Agent Engine container -- the deployed
+    # pipeline never evaluates anything, so shipping pandas there would only
+    # lengthen every container build. Eval is a human-run local tool.
+    #
+    # NOT written as `google-cloud-aiplatform[evaluation]==1.162.0`, which is
+    # the documented way to say this: that extra requires `litellm>=1.83.7,<1.86.0`
+    # and this project pins `litellm==1.93.0` in its main dependencies, so uv
+    # correctly refuses to resolve the two together ("your project and
+    # blogbrief:dev are incompatible"). These two lines are the extra's other
+    # requirements that the eval client actually reaches -- `vertexai/_genai/evals.py`
+    # imports pandas at module scope and `_evals_common.py`/`_evals_metric_handlers.py`
+    # import tqdm; the extra's scikit-learn and ruamel.yaml are for the legacy
+    # `vertexai.preview.evaluation` module, which nothing here uses. tqdm arrives
+    # transitively via `openai` today, and is declared anyway so an unrelated
+    # dependency change cannot quietly remove it.
+    "pandas>=1.0.0",
+    "tqdm>=4.23.0",
 ]
 
 [build-system]

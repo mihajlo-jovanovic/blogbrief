@@ -237,6 +237,13 @@ gcloud storage ls -l "gs://${STATE_BUCKET}/${BLOGBRIEF_STATE_PREFIX:-}/reports/"
 
 ## 8. Run the classification eval set (optional, makes live model calls)
 
+The same five golden cases can be run two ways. They read the same
+`blogbrief.evaluation.golden_cases` module, so neither path can drift from the
+production prompt without the other noticing. **§8a is the honest measurement;
+§8b is the one you can see in the Console.**
+
+### 8a. Locally, with `adk eval`
+
 ```bash
 export GOOGLE_GENAI_USE_VERTEXAI=true
 export GOOGLE_CLOUD_PROJECT="${PROJECT}"
@@ -254,6 +261,68 @@ explains what it does and does not cover; `blogbrief/evaluation/metrics.py`
 explains why none of ADK's built-in metrics fit a stage whose output is JSON
 numbers.
 
+Results land in `tests/eval/.adk/eval_history/`. Nothing here reaches the
+Console — `adk eval` is a local CLI, and its `--eval_storage_uri gs://...` only
+moves those same JSON files into a bucket.
+
+### 8b. On GCP, with the managed Gen AI Evaluation Service
+
+Creates `EvaluationItem` / `EvaluationSet` / `EvaluationRun` resources, which
+*are* Console-visible. Needs the dev dependency group (`pandas`, `tqdm` — see
+the comment in `pyproject.toml` for why the documented
+`google-cloud-aiplatform[evaluation]` extra is not usable here):
+
+```bash
+uv sync
+
+export BLOGBRIEF_GCP_PROJECT="${PROJECT}"
+export BLOGBRIEF_GCP_LOCATION="${LOCATION}"
+export BLOGBRIEF_STATE_BUCKET="${STATE_BUCKET}"
+export BLOGBRIEF_STATE_PREFIX=prod           # optional; omit for the bucket root
+export BLOGBRIEF_CLASSIFICATION_MODEL=gemini-2.5-flash
+
+# Inspect every payload and object name, create nothing:
+uv run python deployment/run_eval.py --dry-run
+
+# For real:
+uv run python deployment/run_eval.py
+```
+
+What it creates, per invocation:
+
+| Resource | Count | Where |
+|---|---|---|
+| Request JSON objects | 5 | `gs://${STATE_BUCKET}/${PREFIX}/evals/<run-id>/requests/` |
+| `EvaluationItem` (REQUEST) | 5 | Vertex AI, region `${LOCATION}` |
+| `EvaluationSet` | 1 | Vertex AI |
+| `EvaluationRun` | 1 | Vertex AI |
+| Result objects | — | `gs://${STATE_BUCKET}/${PREFIX}/evals/<run-id>/results/` |
+
+The run is **asynchronous** — the script returns as soon as it is created. It
+performs inference against `${BLOGBRIEF_CLASSIFICATION_MODEL}` on all five cases
+and then judges the output, so it makes live billed model calls twice over.
+Find it in the Console under **Vertex AI → Evaluation**, or poll it:
+
+```bash
+uv run python - <<'PY'
+import os, vertexai
+client = vertexai.Client(project=os.environ["PROJECT"], location=os.environ["LOCATION"])
+run = client.evals.get_evaluation_run(name=os.environ["EVAL_RUN"])   # printed by run_eval.py
+print(run.state if hasattr(run, "state") else run)
+PY
+```
+
+**Do not trust the score.** The metric is `final_response_match_v2`, an
+LLM-as-judge, chosen only because it is the one prebuilt metric on 1.162.0 that
+reads the golden response at all. The golden response carries *bands*
+(`relevance_min`/`relevance_max`) while the model returns a *value*
+(`relevance`), so the judge is comparing mismatched schemas — it can mark an
+in-band answer as wrong and cannot reward a 0.82 that lands inside [0.7, 1.0].
+The real metric, `relevance_bucket_match`, cannot run server-side; §8a remains
+the measurement. `deployment/run_eval.py`'s module docstring covers this in
+full, including the `Metric.remote_custom_function` route for porting it
+properly.
+
 ## 9. Teardown
 
 ```bash
@@ -270,6 +339,26 @@ gcloud scheduler jobs delete blogbrief-daily --project="${PROJECT}" --location="
 # Keep the state bucket unless you mean to lose the run history
 gcloud storage rm -r "gs://${STAGING_BUCKET}/**"
 # gcloud storage buckets delete "gs://${STATE_BUCKET}"   # destroys all state
+```
+
+Evaluation resources from §8b persist and accumulate — each run leaves five
+items, a set, and a run behind. List and delete them:
+
+```bash
+uv run python - <<'PY'
+import os, vertexai
+client = vertexai.Client(project=os.environ["PROJECT"], location=os.environ["LOCATION"])
+# Inspect before deleting: the SDK surface for listing/deleting eval resources
+# has NOT been exercised, so confirm the method names against
+# .venv/lib/python3.12/site-packages/vertexai/_genai/evals.py first.
+print([m for m in dir(client.evals) if "list" in m or "delete" in m])
+PY
+```
+
+Their GCS side is ordinary objects:
+
+```bash
+gcloud storage rm -r "gs://${STATE_BUCKET}/prod/evals/**"   # eval requests + results only
 ```
 
 Check for orphaned engines from earlier deploys:
