@@ -487,9 +487,15 @@ def test_the_runbook_applies_the_committed_policy_file() -> None:
     # The metric the policy reads has to be the one the runbook creates.
     assert "logging.googleapis.com/user/blogbrief_report_written" in metric
     assert "gcloud logging metrics create blogbrief_report_written" in runbook
-    # The channel placeholder is what the runbook's `sed` substitutes; without
-    # it the policy would be created with nobody to notify.
+    # The committed file ships a placeholder channel, so the runbook has to
+    # replace it before creating the policy -- otherwise the policy is created
+    # with nobody to notify, which fails exactly as silently as the outage the
+    # alert exists to catch. The runbook does that with `jq` setting the field
+    # structurally rather than `sed` rewriting the placeholder's text: `sed`
+    # dies on macOS the moment `${CHANNEL}` is multi-line, which §8c's `$(…)`
+    # capture readily produces. So what is pinned here is that the field is
+    # a placeholder and that the runbook assigns it, not the literal string.
     assert policy["notificationChannels"] == [
         "projects/PROJECT_ID/notificationChannels/CHANNEL_ID"
     ]
-    assert "projects/PROJECT_ID/notificationChannels/CHANNEL_ID" in runbook
+    assert ".notificationChannels = [$ch]" in runbook

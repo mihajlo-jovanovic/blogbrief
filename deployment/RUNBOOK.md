@@ -327,15 +327,31 @@ export CHANNEL=$(gcloud alpha monitoring channels create \
   --channel-labels="email_address=${ALERT_EMAIL}" \
   --format='value(name)')
 
-echo "${CHANNEL}"   # projects/<PROJECT>/notificationChannels/<CHANNEL_ID>
+echo "[${CHANNEL}]"   # [projects/<PROJECT>/notificationChannels/<CHANNEL_ID>]
 ```
 
-If you already have one, list them instead and pick its `name`:
+**Check that in brackets, on one line.** `$(…)` captures everything gcloud
+writes to stdout, and gcloud rebuilds its own Python virtualenv on stdout the
+first time a component needs it — which on 2026-08-01 put sixteen lines of
+`pip` output in front of the channel name and broke §8d. It is a one-time
+bootstrap, so re-running the command usually returns the name alone. Either
+way, do not paste a `${CHANNEL}` you have not looked at.
+
+Listing is the more reliable source, since `create` was also observed ignoring
+`--format`. Use it to recover the name, or to pick an existing channel:
 
 ```bash
 gcloud alpha monitoring channels list --project="${PROJECT}" \
-  --format='table(name,type,displayName,labels.email_address)'
+  --format='table(name,type,displayName,labels.email_address,verificationStatus)'
+
+# then set it literally -- nothing to capture, nothing to go wrong
+export CHANNEL=projects/<PROJECT>/notificationChannels/<CHANNEL_ID>
 ```
+
+A blank `verificationStatus` means the channel has not been confirmed and may
+not deliver. Rather than chasing it, let §8d's expected first alert be the test:
+it fires within a couple of hours of policy creation, and its arrival proves the
+channel end to end. Silence is the signal to go verify.
 
 ### 8d. The alert policy
 
@@ -345,13 +361,22 @@ window and this file together. Its only placeholder is the notification
 channel, which cannot be known before §8c:
 
 ```bash
-sed "s|projects/PROJECT_ID/notificationChannels/CHANNEL_ID|${CHANNEL}|" \
+jq --arg ch "${CHANNEL}" '.notificationChannels = [$ch]' \
   deployment/alert_policy_report_freshness.json > /tmp/blogbrief-alert-policy.json
+
+jq '.notificationChannels' /tmp/blogbrief-alert-policy.json   # one element, the channel
 
 gcloud alpha monitoring policies create \
   --project="${PROJECT}" \
   --policy-from-file=/tmp/blogbrief-alert-policy.json
 ```
+
+`jq`, not `sed`. The obvious `sed "s|…PROJECT_ID…|${CHANNEL}|"` fails on macOS
+with `unescaped newline inside substitute pattern` the moment `${CHANNEL}` holds
+anything multi-line — which §8c's `$(…)` capture readily produces (see the
+warning there). `jq` sets the field structurally, so a malformed variable
+produces visibly wrong JSON rather than a broken `sed` expression, and the
+`--arg` form cannot be broken by quoting at all.
 
 Notes on the fields that are not obvious:
 
