@@ -14,6 +14,7 @@ the agents take the client through their constructor, the same seam
 from __future__ import annotations
 
 import asyncio
+import logging
 import sqlite3
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -23,7 +24,7 @@ import pytest
 from google.adk.runners import InMemoryRunner
 from google.genai import types as genai_types
 
-from blogbrief import constants
+from blogbrief import constants, logging_config
 from blogbrief.config import Config
 from blogbrief.errors import StateSyncError
 from blogbrief.sub_agents import state_keys
@@ -31,12 +32,29 @@ from blogbrief.sub_agents.state_sync import (
     PullStateAgent,
     PushStateAgent,
     checkpoint_wal,
+    sidecar_paths,
     state_files,
 )
 from tests.conftest import make_config
 
 APP_NAME = "blogbrief_m7_state_sync"
 USER_ID = "test-user"
+
+
+def leave_a_warm_container(path: Path, *, database: bytes | None = b"yesterday") -> None:
+    """Recreate what a previous run leaves in a reused container's /tmp.
+
+    Agent Engine reuses warm containers, so `/tmp/blogbrief/` can already hold
+    a database *and* its WAL sidecars when the next run's pull starts. Written
+    as plain bytes rather than by opening SQLite on purpose: closing the last
+    connection to a WAL database makes SQLite delete the sidecars itself, which
+    would erase the exact condition under test.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if database is not None:
+        path.write_bytes(database)
+    for sidecar in sidecar_paths(path):
+        sidecar.write_bytes(b"stale-" + sidecar.name.encode())
 
 
 @dataclass
@@ -203,6 +221,84 @@ def test_one_missing_object_does_not_stop_the_other_from_downloading(
 
     assert state[state_keys.STATE_PULL]["downloaded_files"] == ["blogwatcher"]
     assert state[state_keys.STATE_PULL]["missing_files"] == ["application"]
+
+
+def test_a_pull_removes_the_sidecars_a_previous_run_left_in_the_container(
+    tmp_path: Path,
+) -> None:
+    """The 2026-07-30 outage, as an assertion.
+
+    The pull overwrote `blogbrief.db` and left the previous run's `-wal`/`-shm`
+    beside it. SQLite validates the shared-memory index against the database
+    header when it opens, so alembic's very first `PRAGMA table_info` raised
+    `database disk image is malformed` -- on a database whose bytes in GCS were
+    provably fine.
+    """
+    config = gcs_config(tmp_path)
+    database = Path(config.paths.application_database)
+    leave_a_warm_container(database)
+    storage = FakeStorage(objects={constants.GCS_APPLICATION_DATABASE_OBJECT: b"today"})
+
+    drive(PullStateAgent(config=config, client=storage))
+
+    assert database.read_bytes() == b"today"
+    assert [sidecar for sidecar in sidecar_paths(database) if sidecar.exists()] == []
+
+
+def test_a_pull_clears_the_blogwatcher_sidecars_too(tmp_path: Path) -> None:
+    """BlogWatcher is a separate Go process writing its own WAL, on the same
+    reused filesystem, with the same failure mode."""
+    config = gcs_config(tmp_path)
+    database = Path(config.paths.blogwatcher_database)
+    leave_a_warm_container(database)
+    storage = FakeStorage(objects={constants.GCS_BLOGWATCHER_DATABASE_OBJECT: b"bw"})
+
+    drive(PullStateAgent(config=config, client=storage))
+
+    assert database.read_bytes() == b"bw"
+    assert [sidecar for sidecar in sidecar_paths(database) if sidecar.exists()] == []
+
+
+def test_a_missing_object_still_clears_the_stale_local_database(tmp_path: Path) -> None:
+    """"Starting from a fresh local database" has to mean it.
+
+    The `_pull` docstring's first-deploy path continues past a missing object so
+    the pipeline can build a new database. On a warm container that promise is
+    only true if the old one is removed first -- otherwise the run silently
+    adopts a database nobody pulled, and pushes it back over the missing object
+    as if it were state.
+    """
+    config = gcs_config(tmp_path)
+    database = Path(config.paths.application_database)
+    leave_a_warm_container(database)
+
+    state = drive(PullStateAgent(config=config, client=FakeStorage()))
+
+    assert state[state_keys.STATE_PULL]["missing_files"] == ["application", "blogwatcher"]
+    assert not database.exists()
+    assert [sidecar for sidecar in sidecar_paths(database) if sidecar.exists()] == []
+
+
+def test_the_pull_stage_configures_logging_for_the_rest_of_the_run(
+    tmp_path: Path,
+) -> None:
+    """The deployed pipeline's first line of code is its only startup hook.
+
+    Agent Engine unpickles the agent and never imports the deployment
+    entrypoint, so nothing configured at packaging time runs in the container.
+    `PullStateAgent` is the first stage the unpickled agent executes, which
+    makes it the one place that can give every stage after it somewhere to log
+    -- including its own "pulled ..." line, whose absence is why the
+    2026-07-30 pull failure could not be seen in Cloud Logging.
+    """
+    logger = logging.getLogger(logging_config.ROOT_LOGGER_NAME)
+    saved = list(logger.handlers)
+    logger.handlers.clear()
+    try:
+        drive(PullStateAgent(config=gcs_config(tmp_path), client=FakeStorage()))
+        assert logger.handlers, "the pull stage left blogbrief.* logging nowhere to go"
+    finally:
+        logger.handlers[:] = saved
 
 
 def test_a_download_failure_is_a_state_sync_error(tmp_path: Path) -> None:
@@ -386,6 +482,30 @@ def test_the_wal_is_folded_into_the_db_file_before_it_is_uploaded(
     finally:
         restored.close()
     assert rows == [("committed-into-the-wal",)]
+
+
+def test_a_push_does_not_leave_sidecars_for_the_next_run_to_trip_over(
+    tmp_path: Path,
+) -> None:
+    """The other end of the 2026-07-30 fix.
+
+    The pull is what guarantees a clean start; this is what stops the container
+    this run leaves warm from carrying the trap in the first place. Safe only
+    because the push is last: the checkpoint has folded the WAL into the `.db`
+    file and the bytes are already in GCS by the time these are unlinked.
+    """
+    config = gcs_config(tmp_path)
+    write_databases(config)
+    application = Path(config.paths.application_database)
+    for sidecar in sidecar_paths(application):
+        sidecar.write_bytes(b"")
+    storage = FakeStorage()
+
+    state = drive(PushStateAgent(config=config, client=storage))
+
+    assert state[state_keys.STATE_PUSH]["uploaded"] == 2
+    assert application.read_bytes() == b"database-blogbrief.db"
+    assert [sidecar for sidecar in sidecar_paths(application) if sidecar.exists()] == []
 
 
 def test_checkpointing_a_missing_file_is_a_no_op(tmp_path: Path) -> None:

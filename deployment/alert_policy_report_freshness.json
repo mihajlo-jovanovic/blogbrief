@@ -1,0 +1,38 @@
+{
+  "displayName": "BlogBrief: no daily report written in 26 hours",
+  "documentation": {
+    "mimeType": "text/markdown",
+    "subject": "BlogBrief has not produced a report",
+    "content": "No object has been created under `gs://<STATE_BUCKET>/<PREFIX>/reports/` for 26 hours, so the daily 10:00 UTC run did not finish.\n\n**Cloud Scheduler's own status cannot tell you this.** The Agent Engine endpoint answers `200 OK` before the pipeline runs, so a run that crashes one second in still records an empty `status: {}` against the job. On 2026-07-30 that is exactly what happened: HTTP 200, empty status, and a `MigrationError` 1.3 seconds later that nobody saw for a day. A fresh report object is the only signal that means the work was actually done.\n\nWhere to look, in order:\n\n1. `gcloud storage ls -l \"gs://${STATE_BUCKET}/${BLOGBRIEF_STATE_PREFIX:-}/reports/\"` — confirm the gap is real and find the last good date.\n2. `gcloud logging read 'resource.type=\"aiplatform.googleapis.com/ReasoningEngine\" severity>=WARNING' --freshness=30h` — the run's own tracebacks and, since 2026-07-30, its own INFO lines.\n3. RUNBOOK §6 — re-trigger the run by hand and watch the streamed events.\n\nIf the alert fired without a corresponding gap, check that the log-based metric `blogbrief_report_written` still exists and that Cloud Storage Data Access (DATA_WRITE) audit logs are still enabled — RUNBOOK §8 has both commands."
+  },
+  "combiner": "OR",
+  "conditions": [
+    {
+      "displayName": "No object created under the reports/ prefix in 26 hours",
+      "conditionThreshold": {
+        "filter": "metric.type=\"logging.googleapis.com/user/blogbrief_report_written\" AND resource.type=\"gcs_bucket\"",
+        "aggregations": [
+          {
+            "alignmentPeriod": "86400s",
+            "perSeriesAligner": "ALIGN_SUM",
+            "crossSeriesReducer": "REDUCE_SUM"
+          }
+        ],
+        "comparison": "COMPARISON_LT",
+        "thresholdValue": 1,
+        "duration": "7200s",
+        "trigger": {
+          "count": 1
+        },
+        "evaluationMissingData": "EVALUATION_MISSING_DATA_ACTIVE"
+      }
+    }
+  ],
+  "alertStrategy": {
+    "autoClose": "604800s"
+  },
+  "notificationChannels": [
+    "projects/PROJECT_ID/notificationChannels/CHANNEL_ID"
+  ],
+  "enabled": true
+}

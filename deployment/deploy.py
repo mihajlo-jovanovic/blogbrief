@@ -33,8 +33,9 @@ becomes `/code` there:
 
 Env vars set on the engine: the state bucket and prefix, the three model names
 (forwarded from this shell, since `sources.yaml` refers to them as `${VAR}`),
-and `GOOGLE_GENAI_USE_VERTEXAI=true` so a bare Gemini model string resolves
-through Vertex and the runtime's own ADC -- no API key, no secret (plan §2).
+`GOOGLE_GENAI_USE_VERTEXAI=true` so a bare Gemini model string resolves through
+Vertex and the runtime's own ADC -- no API key, no secret (plan §2) -- and, when
+this shell has it set, `BLOGBRIEF_LOG_LEVEL`.
 """
 
 from __future__ import annotations
@@ -57,6 +58,12 @@ STAGING_BUCKET_ENV_VAR = "BLOGBRIEF_STAGING_BUCKET"
 STATE_BUCKET_ENV_VAR = "BLOGBRIEF_STATE_BUCKET"
 STATE_PREFIX_ENV_VAR = "BLOGBRIEF_STATE_PREFIX"
 CONFIG_ENV_VAR = "BLOGBRIEF_CONFIG"
+#: Optional level override for the deployed run's own logs, read by
+#: `blogbrief.logging_config.ensure_logging_configured` in the container.
+#: Spelled as a literal here for the same reason `BLOGBRIEF_BW_BINARY` is:
+#: this script names the container's environment, and importing the
+#: application package to look a string up would buy nothing.
+LOG_LEVEL_ENV_VAR = "BLOGBRIEF_LOG_LEVEL"
 
 #: Forwarded verbatim to the engine: `sources.yaml` resolves them as `${VAR}`.
 MODEL_ENV_VARS = (
@@ -195,6 +202,14 @@ def engine_env_vars() -> dict[str, str]:
     prefix = os.environ.get(STATE_PREFIX_ENV_VAR, "").strip()
     if prefix:
         env_vars["BLOGBRIEF_STATE_PREFIX"] = prefix
+    # Forwarded only when set, so the container keeps `logging_config`'s own
+    # INFO default otherwise. This is the only dial there is on a deployed
+    # run's log level -- there is no `--verbose` in Agent Engine -- and it
+    # exists because until 2026-07-30 no `blogbrief.*` line reached Cloud
+    # Logging at all.
+    log_level = os.environ.get(LOG_LEVEL_ENV_VAR, "").strip()
+    if log_level:
+        env_vars[LOG_LEVEL_ENV_VAR] = log_level
     for name in MODEL_ENV_VARS:
         env_vars[name] = _require_env(name)
     return env_vars

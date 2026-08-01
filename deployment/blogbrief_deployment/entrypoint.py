@@ -20,6 +20,9 @@ Environment variables (defaults in parentheses):
     BLOGBRIEF_DATA_DIR        (/tmp/blogbrief) -- writable working directory
     BLOGBRIEF_CONFIG          (the `sources.yaml` staged beside this module)
     BLOGBRIEF_BW_BINARY       (the `bin/` copy staged beside this module)
+    BLOGBRIEF_LOG_LEVEL       (INFO)  -- read in the container by
+                              `logging_config.ensure_logging_configured`, not
+                              here; see below for why nothing here can be
 
 The three `llm.*_model` values come from the configuration file's own `${VAR}`
 placeholders, so they are ordinary env vars set on the Agent Engine
@@ -30,6 +33,16 @@ first attribute access through PEP 562, exactly as `blogbrief.agent` does it
 and for the same reason: Agent Engine locates the entrypoint by attribute
 access, but a module that demanded a valid bucket and configuration at *import*
 time could not be unit-tested.
+
+**And the container never imports it at all.** Everything above runs on the
+*packaging* machine: `deploy.py` reads `root_agent` here, and what ships is the
+pickle of the object that produced. The container unpickles it and calls it --
+this module is not on that path. So this is the wrong place for anything that
+has to happen at container start; such things go at the first *use* inside the
+pipeline, which is where `LazySessionFactory`, `BlogWatcherClient`'s
+`BLOGBRIEF_BW_BINARY` override, and (since 2026-07-30) logging configuration
+all live. Deploys have failed on this twice; a third failure was invisible
+rather than loud, because the thing it broke was the logging.
 """
 
 from __future__ import annotations

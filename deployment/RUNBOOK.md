@@ -235,14 +235,169 @@ gcloud storage ls -l "gs://${STATE_BUCKET}/${BLOGBRIEF_STATE_PREFIX:-}/state/"
 gcloud storage ls -l "gs://${STATE_BUCKET}/${BLOGBRIEF_STATE_PREFIX:-}/reports/"
 ```
 
-## 8. Run the classification eval set (optional, makes live model calls)
+## 8. Alert when a run stops producing reports
+
+Set this up before you stop watching the bucket every morning. Skipping it is
+how the 2026-07-30 failure went a full day unnoticed.
+
+### Why the artifact is the only signal
+
+The Agent Engine endpoint returns **`200 OK` before the pipeline runs a line**.
+Cloud Scheduler's job status therefore reports on the HTTP handshake and
+nothing else: on 2026-07-30 the job dispatched on time, got its 200, recorded
+the usual empty `status: {}` — and the run died 1.3 seconds later with
+`MigrationError: database disk image is malformed`. Every dashboard said green.
+No report was written.
+
+That is the same lesson as the §7 scheduler note, one layer deeper: *a
+component reporting success means that component did its part.* Scheduler
+placed the call. It has no opinion on what happened after. The only fact that
+implies the whole pipeline ran — pulled state, scanned, classified, summarized,
+selected, rendered, pushed — is **a new object under `reports/`**. That is what
+this alert watches, and it is deliberately the last artifact in the sequence
+rather than a heartbeat somewhere in the middle.
+
+### 8a. Enable Cloud Storage Data Access audit logs
+
+Object creations are Data Access log entries, which are **off by default** and
+billed. Nothing downstream works without them.
+
+```bash
+gcloud projects get-iam-policy "${PROJECT}" --format=json > /tmp/blogbrief-iam.json
+```
+
+Merge an `auditConfigs` block into that file (there may already be one — add
+the service, do not replace the list):
+
+```json
+{
+  "auditConfigs": [
+    {
+      "service": "storage.googleapis.com",
+      "auditLogConfigs": [{ "logType": "DATA_WRITE" }]
+    }
+  ]
+}
+```
+
+```bash
+gcloud projects set-iam-policy "${PROJECT}" /tmp/blogbrief-iam.json
+```
+
+`DATA_WRITE` only. `DATA_READ` on a bucket the pipeline downloads two databases
+from every day is volume you would be paying to ignore.
+
+### 8b. A log-based metric counting report writes
+
+```bash
+gcloud logging metrics create blogbrief_report_written \
+  --project="${PROJECT}" \
+  --description="One count per object written under the BlogBrief reports/ prefix." \
+  --log-filter='resource.type="gcs_bucket"
+    resource.labels.bucket_name="'"${STATE_BUCKET}"'"
+    protoPayload.methodName="storage.objects.create"
+    protoPayload.resourceName:"/objects/'"${BLOGBRIEF_STATE_PREFIX:+${BLOGBRIEF_STATE_PREFIX}/}"'reports/"'
+```
+
+Notes on the parts that are not obvious:
+
+- **`protoPayload.resourceName:` (colon, not `=`).** Colon is "has substring".
+  The full value is
+  `projects/_/buckets/<bucket>/objects/prod/reports/2026-07-30.md`, so an
+  equality match would need the filename, which changes daily. The leading
+  `/objects/` anchors the substring to the object path and keeps it from
+  matching a bucket that merely happens to be named `…reports…`.
+- **The prefix is interpolated, including its trailing slash**, so the same
+  command works whether or not `BLOGBRIEF_STATE_PREFIX` is set. Without the
+  prefix in the filter, a stray object anywhere in the bucket would look like a
+  successful run.
+- **`storage.objects.create`, not `…update`.** `PushStateAgent` writes each
+  report once, to a new name; the two databases are overwritten and must not
+  count — they are pushed even by a run that produced nothing to report.
+
+### 8c. A notification channel
+
+```bash
+export ALERT_EMAIL=you@example.com
+
+export CHANNEL=$(gcloud alpha monitoring channels create \
+  --project="${PROJECT}" \
+  --display-name="BlogBrief alerts" \
+  --type=email \
+  --channel-labels="email_address=${ALERT_EMAIL}" \
+  --format='value(name)')
+
+echo "${CHANNEL}"   # projects/<PROJECT>/notificationChannels/<CHANNEL_ID>
+```
+
+If you already have one, list them instead and pick its `name`:
+
+```bash
+gcloud alpha monitoring channels list --project="${PROJECT}" \
+  --format='table(name,type,displayName,labels.email_address)'
+```
+
+### 8d. The alert policy
+
+The policy is committed at `deployment/alert_policy_report_freshness.json` — it
+is the actual definition, not an illustration, and a unit test pins its 26-hour
+window and this file together. Its only placeholder is the notification
+channel, which cannot be known before §8c:
+
+```bash
+sed "s|projects/PROJECT_ID/notificationChannels/CHANNEL_ID|${CHANNEL}|" \
+  deployment/alert_policy_report_freshness.json > /tmp/blogbrief-alert-policy.json
+
+gcloud alpha monitoring policies create \
+  --project="${PROJECT}" \
+  --policy-from-file=/tmp/blogbrief-alert-policy.json
+```
+
+Notes on the fields that are not obvious:
+
+- **26 hours is `alignmentPeriod: 86400s` plus `duration: 7200s`, not one
+  93600s window.** Alerting conditions cap the alignment period at 24 hours, so
+  the condition asks "were there zero report writes in the last 24 hours?" and
+  then requires that to hold for 2 more hours before firing. The 2 hours are
+  also the grace a slow run needs: the job fires at 10:00 UTC and a cold-cache
+  bootstrap run is the one workload whose duration nobody has measured.
+- **`evaluationMissingData: EVALUATION_MISSING_DATA_ACTIVE` is the whole
+  policy.** A log-based counter metric writes no points when nothing matches,
+  so the failure this alert exists to catch is precisely the case where the
+  time series *stops existing*. The default behaviour for missing data is to
+  leave the condition unevaluated — which would make the policy silent for
+  exactly as long as BlogBrief was, and for the same reason. It also means the
+  policy fires once shortly after you create it, before the metric has ever
+  seen a report; that first alert is correct and you should let it close on its
+  own after the next successful run.
+- **`autoClose: 604800s`.** An incident closes a week after the condition
+  clears rather than the 30-minute default, so a still-broken pipeline does not
+  quietly stop paging while you are looking at something else.
+- **`comparison: COMPARISON_LT` against `thresholdValue: 1`**, rather than
+  `EQ 0`: with `ALIGN_SUM` over a delta metric the aligned value is a count,
+  and "fewer than one" survives an aligner change that "exactly zero" would
+  not.
+
+Confirm it exists and is enabled:
+
+```bash
+gcloud alpha monitoring policies list --project="${PROJECT}" \
+  --format='table(displayName,enabled,conditions[0].conditionThreshold.duration)'
+```
+
+Test it end to end by deleting nothing and waiting, or force it by pointing the
+metric at a prefix nothing writes to — do **not** test it by deleting a report
+object, since deletion is not what the metric counts and you would learn
+nothing while losing a day's briefing.
+
+## 9. Run the classification eval set (optional, makes live model calls)
 
 The same five golden cases can be run two ways. They read the same
 `blogbrief.evaluation.golden_cases` module, so neither path can drift from the
-production prompt without the other noticing. **§8a is the honest measurement;
-§8b is the one you can see in the Console.**
+production prompt without the other noticing. **§9a is the honest measurement;
+§9b is the one you can see in the Console.**
 
-### 8a. Locally, with `adk eval`
+### 9a. Locally, with `adk eval`
 
 ```bash
 export GOOGLE_GENAI_USE_VERTEXAI=true
@@ -265,7 +420,7 @@ Results land in `tests/eval/.adk/eval_history/`. Nothing here reaches the
 Console — `adk eval` is a local CLI, and its `--eval_storage_uri gs://...` only
 moves those same JSON files into a bucket.
 
-### 8b. On GCP, with the managed Gen AI Evaluation Service
+### 9b. On GCP, with the managed Gen AI Evaluation Service
 
 Creates `EvaluationItem` / `EvaluationSet` / `EvaluationRun` resources, which
 *are* Console-visible. Needs the dev dependency group (`pandas`, `tqdm` — see
@@ -318,12 +473,12 @@ reads the golden response at all. The golden response carries *bands*
 (`relevance_min`/`relevance_max`) while the model returns a *value*
 (`relevance`), so the judge is comparing mismatched schemas — it can mark an
 in-band answer as wrong and cannot reward a 0.82 that lands inside [0.7, 1.0].
-The real metric, `relevance_bucket_match`, cannot run server-side; §8a remains
+The real metric, `relevance_bucket_match`, cannot run server-side; §9a remains
 the measurement. `deployment/run_eval.py`'s module docstring covers this in
 full, including the `Metric.remote_custom_function` route for porting it
 properly.
 
-## 9. Teardown
+## 10. Teardown
 
 ```bash
 # The engine (stops all cost)
@@ -341,7 +496,7 @@ gcloud storage rm -r "gs://${STAGING_BUCKET}/**"
 # gcloud storage buckets delete "gs://${STATE_BUCKET}"   # destroys all state
 ```
 
-Evaluation resources from §8b persist and accumulate — each run leaves five
+Evaluation resources from §9b persist and accumulate — each run leaves five
 items, a set, and a run behind. List and delete them:
 
 ```bash
@@ -389,5 +544,23 @@ entry with the answers.
    make the session factory lazy (a callable that builds the engine on first
    use) so no engine object is ever serialized.
 3. **Is `/tmp` big enough?** `BLOGBRIEF_DATA_DIR` holds both databases plus every
-   fetched article body. Set it elsewhere if the container offers more.
+   fetched article body. Set it elsewhere if the container offers more. *Still
+   open — but it was the wrong question about `/tmp`.* The risk this list
+   anticipated was capacity. What actually took production down on
+   **2026-07-30** was **persistence**: Agent Engine reuses warm containers, so
+   `/tmp/blogbrief/` is not empty at the start of a run. `PullStateAgent`
+   overwrote `blogbrief.db` and left the previous run's `blogbrief.db-wal` and
+   `-shm` beside it; SQLite checks the shared-memory index against the database
+   header when it opens, and alembic's first `PRAGMA table_info` on that
+   mismatch raised `database disk image is malformed`. The run died 1.3 seconds
+   in, having returned HTTP 200. The databases in GCS were never corrupt
+   (`PRAGMA integrity_check` said `ok` on both). Fixed by deleting the
+   destination and both sidecars before every download, and again after every
+   push — see `state_sync.py`'s module docstring and LEARNINGS' M7 entry.
+   Treat `/tmp` as **shared mutable state between runs**, not as scratch space:
+   anything a run leaves there, the next run inherits.
 4. **Idle cost.** Plan §8 wants a Billing check after the first scheduled week.
+5. **How long does the alert in §8 actually take to fire?** The 26-hour window
+   is arithmetic, not a measurement — nobody has watched an incident open. The
+   next unattended failure is what proves it, and the first (correct) alert
+   right after setup only proves the channel works.
