@@ -292,7 +292,39 @@ deploy/streaming gotchas). Still open:
   fixed the same day after its first fire 400ed). **Agent Engine idle-cost verification in
   Billing** still open: check 24–48h after deploy and after the first scheduled week.
 - Sweep spike engines + staging bucket after M0 teardown. The failed first M7 engine was
-  deleted before the redeploy; `agent_engines.list()` (runbook §9) is the orphan check.
+  deleted before the redeploy; `agent_engines.list()` (runbook §10) is the orphan check.
+
+### Enhancement requests (2026-07-28) — REQUESTED, NOT PLANNED
+
+Three asks from the owner after the first week of live operation. None is started; each is
+being scoped separately before any is committed to a milestone.
+
+- **M8 candidate — cheaper local runs via a non-Gemini provider.** Local development runs
+  should not bill Vertex tokens. The requested route is the embedded **Codex SDK** authenticated
+  by **OAuth against an existing ChatGPT Plus subscription**. Open question to settle *first*,
+  because it gates everything else: a ChatGPT Plus subscription is a consumer product and does
+  not include API access; the Codex SDK inherits a ChatGPT sign-in, but driving a content
+  pipeline through it is a coding-agent subscription used as a general LLM API, which is
+  plausibly outside OpenAI's terms. Scope must cover the ToS question, and price the
+  alternatives (OpenAI pay-as-you-go, a local model via Ollama, or simply Gemini Flash for
+  local runs) against the actual saving — measured local runs cost roughly $0.15–0.50 each,
+  so the ceiling on this is low and the effort budget should reflect that. The provider seam
+  itself is real work regardless of which backend wins: `llm.provider` is `google` everywhere
+  and the ADK `LlmAgent`s bind Gemini directly.
+- **M8 candidate — three runs a week instead of daily.** Monday and Friday mornings, plus
+  Sunday night. Two consequences that make this more than a cron edit. (1) **Report-date
+  collision**: the report filename is "today in UTC", and Sunday night US Eastern is already
+  Monday in UTC — a Sunday-night run and the Monday-morning run would write the *same* report
+  object, the second overwriting the first. (2) **Backlog size**: 3×/week means up to
+  72-hour gaps, so each run classifies and summarizes a much larger batch than the ~1–2 minute
+  incremental runs measured so far, which is the first real load test of the 1800s Cloud
+  Scheduler attempt deadline. The `max_article_age_days: 7` freshness gate and the word budget
+  may also need retuning for a larger candidate pool.
+- **M8 candidate — deliver the report to Telegram.** Push the finished brief to the owner's
+  Telegram via a bot. New terminal delivery stage after render, a bot token to hold as a
+  secret, and a formatting problem: reports run ~1600 words (well past Telegram's 4096-character
+  message limit), so this needs message splitting, or sending the report as a document, or a
+  short digest message linking to the full report.
 
 ### Product feedback from first real reports (2026-07-27) — DELIVERED
 

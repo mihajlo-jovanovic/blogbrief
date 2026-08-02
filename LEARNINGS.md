@@ -15,6 +15,12 @@ One entry per milestone (IMPLEMENTATION_PLAN §2 "Learning capture"). Newest fir
 > path was "proven by a manual `jobs run`". It was not — that `jobs run` returned 400 and this
 > entry recorded it as a pass. The claim is retracted, not softened; what proves the scheduled
 > path is below.
+>
+> **Outage (2026-07-30).** The 10:00 UTC run crashed 1.3s in on a reused warm container and
+> Scheduler recorded it as a success. Three fixes: clear the SQLite sidecars on pull, make the
+> deployed run's own logs reach Cloud Logging at all, and alert on the report artifact rather
+> than on anything's HTTP status. See "Third production incident", "The bug nobody could see",
+> and "Alerting: HTTP 200 is not a health check" below.
 
 ### The deploy shakedown (2026-07-28): one lesson, applied twice
 
@@ -282,6 +288,111 @@ abort-everything guard needs a *systemic* signal, not a vacuous universal quanti
 failed" is weak evidence when N is 2 and strong only when the failures share a cause the stage
 can actually observe.
 
+### Third production incident: the container that was not empty (2026-07-30)
+
+The first unattended scheduled run to hit a *reused* container died 1.3 seconds in:
+
+```
+blogbrief.errors.MigrationError: failed to migrate application database
+/tmp/blogbrief/blogbrief.db: (sqlite3.DatabaseError) database disk image is malformed
+```
+
+— from `sync_sources.py` → `db/migrations.py`, at alembic's very first
+`PRAGMA main.table_info("alembic_version")`. Both objects in GCS were fine: `PRAGMA
+integrity_check` returned `ok` on each. The corruption existed only inside the container, and
+only for the 1.3 seconds it took to find it.
+
+Agent Engine **reuses warm containers**, so `/tmp/blogbrief/` still held the previous run's
+`blogbrief.db-wal` and `blogbrief.db-shm`. `PullStateAgent._pull` downloaded onto
+`blogbrief.db` and touched neither sidecar. A WAL-mode SQLite database is three files that are
+only valid as a set — the `-shm` file indexes the `-wal` file, and both are cross-checked
+against the `.db` header on open — so replacing exactly one of the three is not a state SQLite
+repairs. It is the literal definition of a malformed image.
+
+The push side had been right about this since M7: `checkpoint_wal` folds the WAL back in before
+upload, and the module docstring explained why at length. **The reasoning was written down for
+one direction and never applied to the other.** A symmetric operation documented asymmetrically
+is a bug with a paper trail.
+
+Fixed in three places, in descending order of how much each matters:
+
+1. **`_pull` clears the destination and both sidecars before every download** — and does it
+   *unconditionally*, including on the missing-object branch. That branch's docstring already
+   promised the pipeline would "start from a fresh local database"; on a warm container that
+   promise was false, and a run would have silently adopted a database nobody pulled and pushed
+   it back as if it were state. Both databases need it: BlogWatcher is a separate Go process
+   with its own WAL.
+2. **`_push` removes the sidecars again after a successful upload**, so a container this run
+   leaves warm is not already carrying the trap. Defence in depth, not the guarantee — the pull
+   cannot assume the run before it was well-behaved, or was even this code. Safe only because
+   the push is genuinely last: deleting a `-shm` out from under a live writer would be a real
+   hazard.
+3. **Alerting**, below, because none of this would have been noticed for another day.
+
+The generalizable lesson, and it is not about SQLite: **an ephemeral runtime is only ephemeral
+between deployments, not between invocations.** `/tmp` is shared mutable state that outlives a
+run, so every run has to *establish* its preconditions rather than assume them. The M7 runbook
+had already asked a question about `/tmp` — "is it big enough?" — which is what makes this
+worth writing down: the container risk had been thought about, and the wrong property was
+picked. Capacity is the obvious one. Persistence is the one that pages you.
+
+### The bug nobody could see, which is the more expensive one (2026-07-30)
+
+The whole of BlogBrief's output in that incident's logs was **uncaught tracebacks on stderr**.
+`_logger.info("pulled %s -> %s (%d bytes)", ...)` — the one line that would have shown the pull
+stage doing anything — was never emitted anywhere. Alembic's INFO lines *were* there, and that
+red herring cost real time: they appear only because `alembic.ini` ships its own console
+handler, so their presence says nothing about application logging working.
+
+The cause is M7's packaging lesson for the third time. `configure_logging` is called by
+`blogbrief <command>`; the deployed container has no command. It **unpickles the agent object
+and never imports `deployment/entrypoint.py`**, so there was no place a startup hook could
+have been put — and nobody noticed the absence, because absence of logs looks exactly like
+absence of trouble.
+
+`logging_config.ensure_logging_configured()` now configures at first *use*, from
+`PullStateAgent._run_async_impl` (the first line of BlogBrief code a deployed run executes) and
+from `IngestionStageAgent._activate_run` (which already bound the run ID to a logging context
+that, it turns out, drained nowhere). Three properties make it safe to call from several
+places: it is idempotent on "does the `blogbrief` logger have a handler", it yields to
+`configure_logging` so `--verbose` survives, and it touches that one logger only — never the
+root, so alembic's `fileConfig` and SQLAlchemy are left alone. `BLOGBRIEF_LOG_LEVEL` is the
+level dial, forwarded by `deploy.py` when set, because there is no `--verbose` in Agent Engine
+and turning on DEBUG for one bad morning should not need a redeploy.
+
+Worth stating plainly: **this had been broken since the first deploy and was found only by an
+unrelated outage.** Nothing tests for silence. The regression test that exists now asserts the
+pull stage leaves the `blogbrief` logger with a handler — a weak-looking assertion that fails
+loudly against every version of this code before 2026-07-30.
+
+### Alerting: HTTP 200 is not a health check (2026-07-30)
+
+Cloud Scheduler recorded the crashed run as a success — empty `status: {}`, the same as every
+good day. It was not wrong. The Agent Engine endpoint answers `200 OK` *before* the pipeline
+runs, so the 200 describes a handshake and nothing else. This is the M7 scheduler lesson
+("a component reporting success means that component did its part") arriving a second time
+from a different direction, which is roughly how one learns that it is a rule rather than an
+anecdote.
+
+The only trustworthy signal is the artifact: **a fresh object under `reports/`**. It is the
+last thing the pipeline produces, so it implies every stage before it ran. RUNBOOK §8 now sets
+up a Cloud Monitoring policy that fires when nothing lands there for 26 hours, built from GCS
+Data Access audit logs → a log-based counter metric → an alert policy committed at
+`deployment/alert_policy_report_freshness.json`.
+
+Two non-obvious things in it, both of which would have made it as silent as the outage:
+
+- **`evaluationMissingData: EVALUATION_MISSING_DATA_ACTIVE`.** A log-based counter writes no
+  points when nothing matches, so "no report was written" *is* "the time series stopped
+  existing" — and the default for missing data is to leave the condition unevaluated. An alert
+  that goes quiet exactly when its subject does is worse than no alert, because it also reads
+  as reassurance.
+- **26 hours is 24h of alignment plus a 2h `duration`**, since alerting conditions cap the
+  alignment period at 24 hours. Documenting "26 hours" while configuring one 24-hour field is
+  precisely the kind of drift that a policy living half in prose and half in a file produces —
+  so the policy is a committed file and a unit test pins the two halves and the runbook
+  together, the same treatment the scheduler job got after it drifted.
+
 ### Still pending after the deploy
 
 The deploy itself, both verification runs, and the scheduler are done (see "The deploy
@@ -296,8 +407,16 @@ implementation). Remaining:
   The corrected job has been proven by a manual `jobs run` (empty `status`, fresh GCS objects);
   what is still unproven is an unattended fire on a day with a real backlog of new articles —
   which is also the first honest test of the 1800s attempt deadline against a cold workload.
-- The live eval-set run (runbook §8, optional, makes real model calls).
+- The live eval-set run (runbook §9, optional, makes real model calls).
 - Gemini 3.x availability (plan §8, periodic re-check).
+- **The report-freshness alert (runbook §8) is written but not created.** Audit logs, the
+  log-based metric, the notification channel, and the policy are all `gcloud` commands nobody
+  has run. Until they are, the 2026-07-30 failure mode — a crashed run that every dashboard
+  calls green — is still undetected for as long as nobody opens the bucket.
+- **The warm-container fix is unverified in production.** It is covered by unit tests and by
+  reasoning about SQLite's file format, but the condition it repairs only occurs on a reused
+  container, which is not something a deploy can be asked for. The next few scheduled runs are
+  the verification.
 
 ## M6 — Selection, report, and assembly (2026-07-27, COMPLETE)
 

@@ -23,7 +23,7 @@ from blogbrief import constants
 from blogbrief.errors import BlogBriefError
 from blogbrief.ingestion import runs as run_records
 from blogbrief.ingestion.dependencies import IngestionDependencies
-from blogbrief.logging_config import get_logger, set_run_id
+from blogbrief.logging_config import ensure_logging_configured, get_logger, set_run_id
 from blogbrief.sub_agents import state_keys
 
 _logger = get_logger("sub_agents")
@@ -49,7 +49,15 @@ class IngestionStageAgent(BaseAgent):
         step 7 -- `blogbrief run` in M6), which then seeds it as the ADK
         session's initial state. A stage that cannot find it has been wired
         up wrong, and says so rather than inventing a run.
+
+        This is also where a run that came in through neither `blogbrief run`
+        nor `PullStateAgent` -- `adk web`, a bare `Runner`, a future
+        deployment shape -- gets a log handler: binding a run ID to a logging
+        context nothing drains would be an empty gesture, and
+        `ensure_logging_configured` yields to the CLI when the CLI got here
+        first.
         """
+        ensure_logging_configured()
         run_id = state.get(state_keys.RUN_ID)
         if not isinstance(run_id, str) or not run_id:
             raise BlogBriefError(

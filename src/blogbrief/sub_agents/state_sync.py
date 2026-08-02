@@ -44,6 +44,26 @@ checkpoint is best-effort: a database that is not in WAL mode, or one no
 process has ever written, returns without doing anything, and a locked one
 must not fail an otherwise finished run.
 
+### ...and deleted outright before every download (2026-07-30)
+
+Checkpointing before upload is only half of it. Agent Engine **reuses warm
+containers**, so a run can start on a filesystem a *previous* run left behind:
+`/tmp/blogbrief/blogbrief.db-wal` and `-shm` still sitting next to the database
+the pull is about to overwrite. SQLite validates the `-shm` index against the
+`.db` header when it opens, and a header from today's download beside a
+shared-memory index from yesterday's run is not a mismatch it repairs -- it is
+`sqlite3.DatabaseError: database disk image is malformed`, which is how the
+2026-07-30 run died 1.3 seconds in, at alembic's first `PRAGMA table_info`. The
+databases in GCS were fine (`PRAGMA integrity_check` said `ok` on both); the
+corruption existed only in the container.
+
+So `_pull` deletes the destination *and* both sidecars before every download,
+and does it whether or not the object turns out to exist -- a stale local
+database on the missing-object path would otherwise be silently reused as if it
+had been pulled, which is worse than the crash. `_push` removes the sidecars
+again after a successful upload, so a container this run leaves warm is not
+already carrying the trap.
+
 ### The storage seam
 
 Everything above is expressed against `StorageClient`, a five-method protocol.
@@ -71,7 +91,7 @@ from pydantic import PrivateAttr
 from blogbrief import constants
 from blogbrief.config import GCS, Config
 from blogbrief.errors import StateSyncError
-from blogbrief.logging_config import get_logger
+from blogbrief.logging_config import ensure_logging_configured, get_logger
 from blogbrief.sub_agents import state_keys
 from blogbrief.sub_agents.base import stage_event
 
@@ -195,6 +215,46 @@ def state_files(config: Config) -> tuple[_StateFile, ...]:
     )
 
 
+#: The two files SQLite keeps beside a WAL-mode database. They are not
+#: independent caches: the `-shm` file indexes the `-wal` file, and both are
+#: cross-checked against the `.db` header on open, so the three are only ever
+#: valid as a set. Replacing one of them alone is what produces "database disk
+#: image is malformed" (see the module docstring).
+SQLITE_SIDECAR_SUFFIXES = ("-wal", "-shm")
+
+
+def sidecar_paths(path: Path) -> tuple[Path, ...]:
+    """`<name>-wal` and `<name>-shm` for a database at `path`.
+
+    Suffix *appended to the whole filename*, not `Path.with_suffix`: SQLite
+    names them `blogbrief.db-wal`, not `blogbrief-wal.db`.
+    """
+    return tuple(path.with_name(path.name + suffix) for suffix in SQLITE_SIDECAR_SUFFIXES)
+
+
+def clear_database_files(path: Path, *, include_database: bool = True) -> tuple[Path, ...]:
+    """Delete a SQLite database and/or its sidecars, returning what went.
+
+    Best-effort in the same sense `checkpoint_wal` is: a file that cannot be
+    unlinked is logged and stepped past rather than raised on. On the pull side
+    that is the right trade because the download immediately afterwards is the
+    thing that must succeed, and it will report its own failure; on the push
+    side the upload has already happened by the time this runs.
+    """
+    targets = (path, *sidecar_paths(path)) if include_database else sidecar_paths(path)
+    removed: list[Path] = []
+    for target in targets:
+        try:
+            target.unlink()
+        except FileNotFoundError:
+            continue
+        except OSError as exc:  # pragma: no cover - a read-only or busy /tmp
+            _logger.warning("could not remove %s: %s", target, exc)
+            continue
+        removed.append(target)
+    return tuple(removed)
+
+
 def checkpoint_wal(path: Path) -> bool:
     """Fold a SQLite database's write-ahead log back into the `.db` file.
 
@@ -273,6 +333,16 @@ class PullStateAgent(_StateSyncAgent):
         super().__init__(config=config, name=name, client=client)
 
     async def _run_async_impl(self, ctx: InvocationContext) -> AsyncGenerator[Event, None]:
+        # The first line of BlogBrief code a deployed run executes, and
+        # therefore the only place that can make the rest of the run visible.
+        # Agent Engine unpickles the agent and never imports the deployment
+        # entrypoint, so there is no startup hook to configure logging from
+        # (`logging_config` explains this at length). Without it, everything
+        # below -- including the "pulled ... -> ... bytes" line, whose absence
+        # is what made the 2026-07-30 pull failure impossible to see -- goes
+        # nowhere at all.
+        ensure_logging_configured()
+
         files = state_files(self.config)
         _logger.info(
             "state pull starting: bucket=%s objects=%s",
@@ -309,6 +379,21 @@ class PullStateAgent(_StateSyncAgent):
         missing: list[str] = []
         for item in files:
             try:
+                # Before the `exists` check, not after it, and unconditionally.
+                # Whatever this container holds is at best a copy of what GCS
+                # is about to hand back and at worst yesterday's run left in
+                # place by a warm restart -- and on the missing-object branch
+                # "starting from a fresh local database" is a promise this line
+                # is what keeps. Both databases need it: BlogWatcher is a
+                # separate Go process and leaves WAL sidecars of its own.
+                removed = clear_database_files(item.local_path)
+                if removed:
+                    _logger.info(
+                        "cleared %d stale local file(s) before pulling %s: %s",
+                        len(removed),
+                        item.label,
+                        ", ".join(path.name for path in removed),
+                    )
                 if not client.exists(item.object_name):
                     missing.append(item.label)
                     _logger.info(
@@ -406,6 +491,18 @@ class PushStateAgent(_StateSyncAgent):
                 checkpoint_wal(item.local_path)
             self._upload_atomically(client, item)
             uploaded.append(item.label)
+            if item.local_path.suffix == ".db":
+                # Defence in depth against the 2026-07-30 outage. The pull is
+                # what *guarantees* a clean start (it cannot assume the run
+                # before it was well-behaved, or was even this code), but a
+                # container this run leaves warm should not be carrying the
+                # trap either. Safe here specifically because this is the last
+                # stage of the last thing the process does: the checkpoint
+                # above already folded the WAL into the `.db` file, the bytes
+                # are already in GCS, and nothing downstream writes. Deleting a
+                # `-shm` file out from under a *live* writer would be a real
+                # hazard, which is why this is here and not anywhere earlier.
+                clear_database_files(item.local_path, include_database=False)
         return {
             "bucket": self.config.gcs.bucket_name,
             "uploaded": len(uploaded),
@@ -465,11 +562,14 @@ def _size_of(path: Path) -> int:
 __all__ = [
     "PULL_AGENT_NAME",
     "PUSH_AGENT_NAME",
+    "SQLITE_SIDECAR_SUFFIXES",
     "GcsStorageClient",
     "PullStateAgent",
     "PushStateAgent",
     "StorageClient",
     "build_storage_client",
     "checkpoint_wal",
+    "clear_database_files",
+    "sidecar_paths",
     "state_files",
 ]

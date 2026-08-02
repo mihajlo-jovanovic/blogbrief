@@ -7,8 +7,8 @@ billable GCP resources. The human runs::
     uv run python deployment/run_eval.py --dry-run   # builds everything, creates nothing
     uv run python deployment/run_eval.py             # for real
 
-See `deployment/RUNBOOK.md` §9 for the env vars, the teardown, and where to look
-in the Console afterwards.
+See `deployment/RUNBOOK.md` §9b for the env vars, §10 for the teardown, and
+where to look in the Console afterwards.
 
 ### Why this exists alongside `adk eval`
 
@@ -177,7 +177,7 @@ def _require_env(name: str) -> str:
     value = os.environ.get(name)
     if not value:
         raise SystemExit(
-            f"{name} is not set. See deployment/RUNBOOK.md §9 for the full list."
+            f"{name} is not set. See deployment/RUNBOOK.md §9b for the full list."
         )
     return value
 
@@ -288,7 +288,7 @@ def main(argv: list[str] | None = None) -> None:
         "Console under Vertex AI -> Evaluation. Results land at "
         f"{destination}."
     )
-    print("Remember the teardown in RUNBOOK.md §9: these resources persist.")
+    print("Remember the teardown in RUNBOOK.md §10: these resources persist.")
 
 
 if __name__ == "__main__":

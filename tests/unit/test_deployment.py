@@ -13,7 +13,9 @@ into the wheel, so it is not reachable as `blogbrief.something`.
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
+from typing import Any
 
 import deploy as deploy_module
 import pytest
@@ -319,6 +321,34 @@ def test_the_engine_environment_routes_gemini_through_vertex(
     )
 
 
+def test_the_log_level_is_forwarded_only_when_this_shell_sets_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The container's only log dial -- Agent Engine has no `--verbose`.
+
+    Absent by default so the deployed run keeps `logging_config`'s own INFO
+    rather than inheriting whatever a laptop happened to export.
+    """
+    monkeypatch.setenv("BLOGBRIEF_STATE_BUCKET", "blogbrief-state")
+    for name in deploy_module.MODEL_ENV_VARS:
+        monkeypatch.setenv(name, "gemini-2.5-pro")
+    monkeypatch.delenv(deploy_module.LOG_LEVEL_ENV_VAR, raising=False)
+
+    assert deploy_module.LOG_LEVEL_ENV_VAR not in deploy_module.engine_env_vars()
+
+    monkeypatch.setenv(deploy_module.LOG_LEVEL_ENV_VAR, "DEBUG")
+
+    assert deploy_module.engine_env_vars()[deploy_module.LOG_LEVEL_ENV_VAR] == "DEBUG"
+
+
+def test_the_deploy_and_the_application_agree_on_the_log_level_variable() -> None:
+    """`deploy.py` names the container's environment in literals (as it does
+    for `BLOGBRIEF_BW_BINARY`); this is what stops the two halves drifting."""
+    from blogbrief import logging_config
+
+    assert deploy_module.LOG_LEVEL_ENV_VAR == logging_config.LOG_LEVEL_ENV_VAR
+
+
 def test_the_extra_packages_list_matches_the_staged_tree() -> None:
     """Arcnames are the paths as given, so these must be bare directory names."""
     assert deploy_module.EXTRA_PACKAGES == [
@@ -399,3 +429,73 @@ def test_the_runbook_schedules_the_endpoint_the_code_declares() -> None:
     assert targets, "the runbook no longer shows a scheduler HTTP target"
     assert all(deploy_module.SCHEDULER_ENDPOINT in line for line in targets)
     assert f'"class_method":"{deploy_module.SCHEDULER_CLASS_METHOD}"' in runbook
+
+
+# ---------------------------------------------------------------------------
+# The report-freshness alert policy (RUNBOOK §8)
+# ---------------------------------------------------------------------------
+
+ALERT_POLICY = Path(deploy_module.__file__).parent / "alert_policy_report_freshness.json"
+
+#: What the runbook promises the policy waits: 24h of aligned window plus a 2h
+#: grace period. Alerting conditions cap `alignmentPeriod` at 24 hours, so this
+#: is the only shape "26 hours" can take.
+ALERT_WINDOW_SECONDS = 26 * 60 * 60
+
+
+def _alert_condition() -> dict[str, Any]:
+    policy = json.loads(ALERT_POLICY.read_text(encoding="utf-8"))
+    conditions = policy["conditions"]
+    assert len(conditions) == 1, "the runbook describes exactly one condition"
+    return dict(conditions[0]["conditionThreshold"])
+
+
+def test_the_alert_fires_after_the_twenty_six_hours_the_runbook_documents() -> None:
+    """The number is split across two fields, which is exactly how a documented
+    26 hours quietly becomes an actual 24."""
+    condition = _alert_condition()
+    aligned = int(condition["aggregations"][0]["alignmentPeriod"].removesuffix("s"))
+    duration = int(str(condition["duration"]).removesuffix("s"))
+
+    assert aligned + duration == ALERT_WINDOW_SECONDS
+    assert aligned <= 24 * 60 * 60, "alerting conditions cap the alignment period at 24h"
+
+
+def test_the_alert_treats_a_vanished_time_series_as_the_failure() -> None:
+    """The whole point. A log-based counter writes no points when nothing
+    matches, so "no report was written" *is* "the metric stopped existing" --
+    and the default for missing data is to leave the condition unevaluated,
+    i.e. to be as silent as the outage it is watching for.
+    """
+    condition = _alert_condition()
+
+    assert condition["evaluationMissingData"] == "EVALUATION_MISSING_DATA_ACTIVE"
+    assert condition["comparison"] == "COMPARISON_LT"
+    assert condition["thresholdValue"] == 1
+
+
+def test_the_runbook_applies_the_committed_policy_file() -> None:
+    """Same failure mode as the scheduler job: a policy that lives half in a
+    file and half in prose drifts in the half nothing checks.
+    """
+    runbook = (Path(deploy_module.__file__).parent / "RUNBOOK.md").read_text()
+    policy = json.loads(ALERT_POLICY.read_text(encoding="utf-8"))
+    metric = policy["conditions"][0]["conditionThreshold"]["filter"]
+
+    assert "--policy-from-file=" in runbook
+    assert ALERT_POLICY.name in runbook
+    # The metric the policy reads has to be the one the runbook creates.
+    assert "logging.googleapis.com/user/blogbrief_report_written" in metric
+    assert "gcloud logging metrics create blogbrief_report_written" in runbook
+    # The committed file ships a placeholder channel, so the runbook has to
+    # replace it before creating the policy -- otherwise the policy is created
+    # with nobody to notify, which fails exactly as silently as the outage the
+    # alert exists to catch. The runbook does that with `jq` setting the field
+    # structurally rather than `sed` rewriting the placeholder's text: `sed`
+    # dies on macOS the moment `${CHANNEL}` is multi-line, which §8c's `$(…)`
+    # capture readily produces. So what is pinned here is that the field is
+    # a placeholder and that the runbook assigns it, not the literal string.
+    assert policy["notificationChannels"] == [
+        "projects/PROJECT_ID/notificationChannels/CHANNEL_ID"
+    ]
+    assert ".notificationChannels = [$ch]" in runbook
