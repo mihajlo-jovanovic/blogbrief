@@ -166,7 +166,12 @@ def build_root_agent(
             # rerun demote its own report (see `scoring.selection`).
             RankSelectAgent(deps=deps, force=force, report_date=report_date),
             build_synthesize_agent(deps=deps, model=synthesis_model or model),
-            RenderReportAgent(deps=deps, report_date=report_date),
+            # Given the storage seam so it can persist the report the moment it
+            # is written, rather than leaving the run's one irreplaceable
+            # artifact to the trailing push (state_sync docstring, 2026-08-14).
+            RenderReportAgent(
+                deps=deps, report_date=report_date, storage_client=storage_client
+            ),
         ]
     )
 

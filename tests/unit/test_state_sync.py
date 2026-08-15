@@ -32,6 +32,7 @@ from blogbrief.sub_agents.state_sync import (
     PullStateAgent,
     PushStateAgent,
     checkpoint_wal,
+    push_report,
     sidecar_paths,
     state_files,
 )
@@ -380,6 +381,59 @@ def test_a_push_uploads_the_rendered_report_from_session_state(tmp_path: Path) -
 
     assert storage.objects["p/reports/2026-07-27.md"] == b"# Briefing\n"
     assert state[state_keys.STATE_PUSH]["uploaded"] == 3
+
+
+def test_push_report_uploads_one_report_on_its_own(tmp_path: Path) -> None:
+    """`RenderReportAgent`'s early upload, without the rest of the push.
+
+    The report has to be able to reach GCS without the databases and without
+    the stage that normally carries it, because on 2026-08-14 that stage never
+    got to run (see the module docstring).
+    """
+    config = gcs_config(tmp_path, prefix="p")
+    report = tmp_path / "reports" / "2026-08-14.md"
+    report.parent.mkdir(parents=True, exist_ok=True)
+    report.write_text("# Briefing\n", encoding="utf-8")
+    storage = FakeStorage()
+
+    object_name = push_report(config, report, client=storage)
+
+    assert object_name == "p/reports/2026-08-14.md"
+    assert storage.objects["p/reports/2026-08-14.md"] == b"# Briefing\n"
+    # Same atomic dance as every other upload, not a shortcut past it.
+    assert storage.names("upload") == ["p/reports/2026-08-14.md.uploading"]
+    assert storage.names("delete") == ["p/reports/2026-08-14.md.uploading"]
+
+
+def test_the_early_report_upload_targets_the_object_the_push_stage_uses(
+    tmp_path: Path,
+) -> None:
+    """The two uploads must overwrite each other, not sit side by side."""
+    config = gcs_config(tmp_path, prefix="p")
+    write_databases(config)
+    report = tmp_path / "reports" / "2026-08-14.md"
+    report.parent.mkdir(parents=True, exist_ok=True)
+    report.write_text("# Briefing\n", encoding="utf-8")
+    storage = FakeStorage()
+
+    push_report(config, report, client=storage)
+    drive(
+        PushStateAgent(config=config, client=storage),
+        initial_state={state_keys.REPORT_PATH: str(report)},
+    )
+
+    reports = [name for name in storage.objects if "/reports/" in name]
+    assert reports == ["p/reports/2026-08-14.md"]
+
+
+def test_push_report_refuses_a_report_that_is_not_there(tmp_path: Path) -> None:
+    config = gcs_config(tmp_path)
+    storage = FakeStorage()
+
+    with pytest.raises(StateSyncError, match="no report to upload"):
+        push_report(config, tmp_path / "reports" / "missing.md", client=storage)
+
+    assert storage.calls == []
 
 
 def test_a_push_without_a_report_still_uploads_both_databases(tmp_path: Path) -> None:

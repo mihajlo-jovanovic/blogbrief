@@ -64,6 +64,35 @@ had been pulled, which is worse than the crash. `_push` removes the sidecars
 again after a successful upload, so a container this run leaves warm is not
 already carrying the trap.
 
+### The report is uploaded twice, on purpose (2026-08-14)
+
+The push is the last thing a run does, which for sixteen days was merely a
+tidy ordering and on 2026-08-14 turned out to be a liability. Both runs that
+day rendered a report, logged `state push starting`, and then stopped dead --
+no traceback, no temp object, `state/` untouched. The cause was not in this
+module: Agent Engine tore the invocation's response stream down mid-run
+(`UNAVAILABLE: Stream removed (Socket closed)`, visible only to a caller that
+consumes the stream, which Cloud Scheduler does not). Killing the stream
+cancels the server-side generator, and the cancellation lands on the next
+`await` -- which, at the end of the pipeline, is the push. `CancelledError`
+unwinds silently, so every dashboard reported success and two finished briefs
+died in `/tmp`.
+
+Two defences, because neither is sufficient alone:
+
+1. **`RenderReportAgent` uploads the report as soon as it is written**, before
+   it yields its event, via `push_report`. The brief is the one artifact a
+   rerun cannot cheaply reproduce, so it stops waiting on a stage boundary and
+   an event round-trip to become durable.
+2. **This stage's push is shielded and both failure paths are logged.** The
+   databases still upload here, and the report uploads again -- idempotently,
+   onto the same object name -- so a failed early upload still has a second
+   chance.
+
+That narrows the window rather than closing it: work done inside a streamed
+generator is only ever as durable as the stream. Closing it properly means not
+performing the durable write inside the invocation at all.
+
 ### The storage seam
 
 Everything above is expressed against `StorageClient`, a five-method protocol.
@@ -255,6 +284,71 @@ def clear_database_files(path: Path, *, include_database: bool = True) -> tuple[
     return tuple(removed)
 
 
+def upload_atomically(client: StorageClient, item: _StateFile) -> None:
+    """Upload -> server-side copy -> delete the temp (plan §4.2).
+
+    A failure in the first two steps leaves the previous object untouched,
+    which is the property the whole dance exists for. A failure in the third
+    leaves a stray temp object that the next run overwrites, so it is logged
+    rather than raised.
+
+    Module-level rather than a `PushStateAgent` method because
+    `RenderReportAgent` uploads the report through it too (see `push_report`).
+    """
+    temp_name = item.object_name + constants.GCS_TEMP_OBJECT_SUFFIX
+    try:
+        client.upload(temp_name, item.local_path)
+        client.copy(temp_name, item.object_name)
+    except Exception as exc:  # noqa: BLE001 - the GCS SDK raises anything
+        raise StateSyncError(
+            f"could not upload the {item.label} file to {item.object_name}: "
+            f"{type(exc).__name__}: {exc}"
+        ) from exc
+    try:
+        client.delete(temp_name)
+    except Exception as exc:  # noqa: BLE001 - the object is already in place
+        _logger.warning("could not delete the temporary object %s: %s", temp_name, exc)
+    _logger.info(
+        "pushed %s -> %s (%d bytes)",
+        item.local_path,
+        item.object_name,
+        _size_of(item.local_path),
+    )
+
+
+def report_state_file(config: Config, report_path: Path) -> _StateFile:
+    """The object a rendered report is mirrored to.
+
+    Shared so that the early upload in `RenderReportAgent` and the trailing one
+    in `PushStateAgent` can never disagree about the object name -- the second
+    must overwrite the first, not sit beside it.
+    """
+    return _StateFile(
+        label="report",
+        local_path=report_path,
+        object_name=config.gcs.object_name(
+            f"{constants.GCS_REPORTS_PREFIX}/{report_path.name}"
+        ),
+    )
+
+
+def push_report(
+    config: Config, report_path: Path, *, client: StorageClient | None = None
+) -> str:
+    """Upload one rendered report, returning the object name written.
+
+    The report is the run's only irreplaceable artifact -- the databases can be
+    rebuilt by re-running, the brief cannot without paying for the LLM stages
+    again -- so it is persisted here, the instant it exists, rather than waiting
+    for the trailing `PushStateAgent`. See the module docstring on 2026-08-14.
+    """
+    item = report_state_file(config, report_path)
+    if not item.local_path.is_file():
+        raise StateSyncError(f"there is no report to upload at {item.local_path}")
+    upload_atomically(client or build_storage_client(config.gcs), item)
+    return item.object_name
+
+
 def checkpoint_wal(path: Path) -> bool:
     """Fold a SQLite database's write-ahead log back into the `.db` file.
 
@@ -441,15 +535,10 @@ class PushStateAgent(_StateSyncAgent):
         report_path = _report_path(ctx.session.state)
         files = list(state_files(self.config))
         if report_path is not None:
-            files.append(
-                _StateFile(
-                    label="report",
-                    local_path=report_path,
-                    object_name=self.config.gcs.object_name(
-                        f"{constants.GCS_REPORTS_PREFIX}/{report_path.name}"
-                    ),
-                )
-            )
+            # Re-uploaded even though `RenderReportAgent` already pushed it: the
+            # write is idempotent and overwrites the same object name, and if
+            # the early upload failed this is the second chance.
+            files.append(report_state_file(self.config, report_path))
 
         _logger.info(
             "state push starting: bucket=%s files=%d report=%s",
@@ -458,7 +547,31 @@ class PushStateAgent(_StateSyncAgent):
             report_path or "none",
         )
 
-        summary = await asyncio.to_thread(self._push, files)
+        # Shielded, and with both failure paths logged, because of 2026-08-14
+        # (see the module docstring). `CancelledError` is a `BaseException`, so
+        # the `except Exception` below would sail straight past the failure this
+        # guard exists for -- it needs its own arm, and it needs to come first.
+        push = asyncio.ensure_future(asyncio.to_thread(self._push, files))
+        try:
+            summary = await asyncio.shield(push)
+        except asyncio.CancelledError:
+            _logger.error(
+                "state push CANCELLED against gs://%s -- the invocation was torn "
+                "down mid-push. The upload is shielded and may still complete in "
+                "its thread, but nothing here will observe it: check the bucket "
+                "before assuming this run produced nothing.",
+                self.config.gcs.bucket_name,
+                exc_info=True,
+            )
+            raise
+        except Exception:
+            _logger.error(
+                "state push FAILED against gs://%s; this run rendered a report but "
+                "did not persist it",
+                self.config.gcs.bucket_name,
+                exc_info=True,
+            )
+            raise
 
         _logger.info(
             "state push finished: %d uploaded, %d skipped (absent locally)",
@@ -512,32 +625,7 @@ class PushStateAgent(_StateSyncAgent):
         }
 
     def _upload_atomically(self, client: StorageClient, item: _StateFile) -> None:
-        """Upload -> server-side copy -> delete the temp (plan §4.2).
-
-        A failure in the first two steps leaves the previous object untouched,
-        which is the property the whole dance exists for. A failure in the
-        third leaves a stray temp object that the next run overwrites, so it is
-        logged rather than raised.
-        """
-        temp_name = item.object_name + constants.GCS_TEMP_OBJECT_SUFFIX
-        try:
-            client.upload(temp_name, item.local_path)
-            client.copy(temp_name, item.object_name)
-        except Exception as exc:  # noqa: BLE001 - the GCS SDK raises anything
-            raise StateSyncError(
-                f"could not upload the {item.label} file to {item.object_name}: "
-                f"{type(exc).__name__}: {exc}"
-            ) from exc
-        try:
-            client.delete(temp_name)
-        except Exception as exc:  # noqa: BLE001 - the object is already in place
-            _logger.warning("could not delete the temporary object %s: %s", temp_name, exc)
-        _logger.info(
-            "pushed %s -> %s (%d bytes)",
-            item.local_path,
-            item.object_name,
-            _size_of(item.local_path),
-        )
+        upload_atomically(client, item)
 
 
 def _report_path(state: dict[str, Any]) -> Path | None:
