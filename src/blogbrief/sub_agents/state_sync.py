@@ -69,14 +69,28 @@ already carrying the trap.
 The push is the last thing a run does, which for sixteen days was merely a
 tidy ordering and on 2026-08-14 turned out to be a liability. Both runs that
 day rendered a report, logged `state push starting`, and then stopped dead --
-no traceback, no temp object, `state/` untouched. The cause was not in this
-module: Agent Engine tore the invocation's response stream down mid-run
-(`UNAVAILABLE: Stream removed (Socket closed)`, visible only to a caller that
-consumes the stream, which Cloud Scheduler does not). Killing the stream
-cancels the server-side generator, and the cancellation lands on the next
-`await` -- which, at the end of the pipeline, is the push. `CancelledError`
-unwinds silently, so every dashboard reported success and two finished briefs
-died in `/tmp`.
+no traceback, no temp object, `state/` untouched. Every dashboard reported
+success and two finished briefs died in `/tmp`.
+
+The cause is not in this module, and is **still open with Google** as
+issuetracker 546627202. What is established: the serving container is killed
+outright -- no `Shutting down`, no `Finished server process`, no traceback on
+any failure -- and the kill lands at a point that has moved earlier over time
+(the final upload on 08-14; two minutes in, mid-extraction, on 08-15). When it
+lands after the render, the invocation's async generator is cancelled and the
+cancellation surfaces at the next `await`, which at the end of this pipeline is
+the push; `CancelledError` unwinds silently. That is the shape these defences
+are for.
+
+Resist the urge to write down a tidier cause here. An earlier version of this
+docstring asserted that Agent Engine "tore the response stream down mid-run",
+inferred from a `UNAVAILABLE: Stream removed (Socket closed)` seen by a client
+consuming the stream. That is the client-side *symptom* of the container
+going away, and reading it as the cause survived exactly one more day. Three
+hypotheses have died here already -- instance replacement (a successful run
+booted eight workers mid-flight), stream idle timeout (a longer run succeeded
+the day before a shorter one failed), and OOM (the same workload peaks at
+284 MB against a 4 GiB allocation).
 
 Two defences, because neither is sufficient alone:
 
@@ -91,7 +105,12 @@ Two defences, because neither is sufficient alone:
 
 That narrows the window rather than closing it: work done inside a streamed
 generator is only ever as durable as the stream. Closing it properly means not
-performing the durable write inside the invocation at all.
+performing the durable write inside the invocation at all -- but the right
+design depends on what is killing the container, so it waits on Google.
+
+Neither defence helps a run killed *before* the render, which is what happened
+on 2026-08-15: no report existed to save. Do not read a quiet log as evidence
+that these worked.
 
 ### The storage seam
 

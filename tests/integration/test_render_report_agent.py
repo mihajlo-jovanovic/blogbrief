@@ -47,7 +47,7 @@ from blogbrief.sub_agents import state_keys
 from blogbrief.sub_agents.render_report import RenderReportAgent
 from tests.conftest import make_config
 from tests.llm_helpers import summarize_article
-from tests.unit.test_state_sync import FakeStorage
+from tests.storage_helpers import FakeStorage
 
 APP_NAME = "blogbrief_m6_render"
 USER_ID = "test-user"

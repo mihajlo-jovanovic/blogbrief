@@ -16,10 +16,12 @@ turns it off for a caller that would rather close the run itself.
 
 **Why this stage also uploads.** Since 2026-08-14 it pushes the rendered report
 to GCS itself, before yielding its event, when a bucket is configured. The
-trailing `PushStateAgent` still uploads everything including the report, but a
-torn-down invocation stream cancels whatever has not happened yet -- and the
-brief, unlike the databases, cannot be reproduced without paying for the LLM
-stages again. `state_sync`'s module docstring has the incident.
+trailing `PushStateAgent` still uploads everything including the report, but
+the serving container is being killed mid-invocation and everything past this
+`yield` is cancellable -- and the brief, unlike the databases, cannot be
+reproduced without paying for the LLM stages again. Root cause is still open
+with Google; `state_sync`'s module docstring has the incident and the
+hypotheses that have already died.
 
 Reads `state["brief"]` (a dict -- ADK's `output_key` writes
 `model_dump(exclude_none=True)`, not the model) and `state["selected_ids"]`,
@@ -178,9 +180,11 @@ class RenderReportAgent(IngestionStageAgent):
         except asyncio.CancelledError:
             _logger.error(
                 "report upload CANCELLED -- the invocation was torn down between "
-                "writing %s and persisting it; the brief exists only in this "
-                "container's filesystem",
+                "writing %s and persisting it. The upload is shielded and may "
+                "still complete in its thread, but nothing here will observe it: "
+                "check gs://%s before assuming the brief is lost.",
                 report_path,
+                self.deps.config.gcs.bucket_name,
                 exc_info=True,
             )
             raise
