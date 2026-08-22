@@ -128,6 +128,20 @@ class Processing(BaseModel):
     maximum_response_bytes: int = 5_000_000
     retry_count: int = 2
     retry_backoff_seconds: int = 2
+    heartbeat_interval_seconds: float = 20.0
+    """Seconds of stream silence before a running stage emits a keep-alive event.
+
+    The pipeline is invoked over a streaming response and every deterministic
+    stage emits exactly one event, at its boundary, so a stage that runs longer
+    than the stream's idle tolerance leaves the socket silent for its whole
+    duration -- which is what killed the 2026-08-22 run 60.7s after the last
+    event, while the container went on working for another 91 seconds.
+    `sub_agents.base.with_heartbeat` has the evidence and the caveat.
+
+    20s gives roughly 3x margin under the observed ~60s. **0 disables
+    heartbeats entirely**, which is how a caller opts out; there is no separate
+    on/off flag.
+    """
 
 
 class LLMConfig(BaseModel):

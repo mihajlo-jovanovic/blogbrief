@@ -113,12 +113,15 @@ class SyncSourcesAgent(IngestionStageAgent):
             "created here" if created_run else "from session state",
         )
 
+        work = self._with_heartbeat(ctx, asyncio.to_thread(self._reconcile))
         try:
-            outcome = await asyncio.to_thread(self._reconcile)
+            async for beat in work:
+                yield beat
         except BlogBriefError as exc:
             self._fail_run(run_id, exc)
             _logger.error("source sync stage failed: %s", exc.message)
             raise
+        outcome = work.result
 
         summary = outcome.summary()
         _logger.info(

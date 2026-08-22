@@ -29,7 +29,29 @@ Three ADK mechanisms carry the weight, all verified against the installed
    duplicate article IDs. The after-callback is the only place that sees the
    raw response together with `usage_metadata`.
 
-`include_contents='none'` is set per plan §3 rule 4.
+`include_contents='none'` is set per plan §3 rule 4. That is also what keeps
+the stage heartbeats (`sub_agents.base.with_heartbeat`) out of this prompt: no
+earlier event's content reaches it, heartbeats included.
+
+### This stage has NO heartbeat, and that is a real remaining gap
+
+Every other stage in the pipeline is one of ours: an async generator whose own
+`yield` can put a keep-alive event on the response stream while it works. This
+one is ADK's `LlmAgent`. Its `_run_async_impl` is ADK's code, it makes the model
+call itself, and nothing of ours sits between the request going out and the
+response coming back -- so there is no `await` here to wrap and no generator of
+ours to yield from.
+
+That matters because synthesis is a single model call producing a
+`report_word_budget`-sized brief, which is on the order of tens of seconds and
+can plausibly exceed the ~60s gap that closed the 2026-08-22 stream. **If the
+stream still dies during synthesis after this change, this is why.** The fix
+would be a wrapper `BaseAgent` that drives `llm_agent.run_async(ctx)` into a
+queue and yields heartbeats while the queue is idle; it is not written because
+it puts a hand-rolled pump between `SequentialAgent` and its one `LlmAgent`
+sub-agent (agent-state events, `should_pause_invocation`, resumability), and
+that is not a trade worth making before the heartbeats have shown whether an
+idle gap is the mechanism at all.
 """
 
 from __future__ import annotations

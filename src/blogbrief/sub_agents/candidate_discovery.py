@@ -83,23 +83,34 @@ class CandidateDiscoveryAgent(IngestionStageAgent):
                 "all" if selected_ids is None else len(selected_ids),
             )
 
-            articles = await asyncio.to_thread(self.deps.adapter.list_articles)
+            read_back = self._with_heartbeat(
+                ctx, asyncio.to_thread(self.deps.adapter.list_articles)
+            )
+            async for beat in read_back:
+                yield beat
+            articles = read_back.result
             if selected_ids is not None:
                 wanted = set(selected_ids)
                 articles = [article for article in articles if article.id in wanted]
 
-            result = await asyncio.to_thread(
-                self._discover_and_persist,
-                run_id,
-                articles,
-                force,
-                since,
-                scan_started_at,
+            work = self._with_heartbeat(
+                ctx,
+                asyncio.to_thread(
+                    self._discover_and_persist,
+                    run_id,
+                    articles,
+                    force,
+                    since,
+                    scan_started_at,
+                ),
             )
+            async for beat in work:
+                yield beat
         except BlogBriefError as exc:
             self._fail_run(run_id, exc)
             _logger.error("discovery stage failed: %s", exc.message)
             raise
+        result = work.result
 
         summary: dict[str, Any] = {
             "first_successful_run": result.outcome.first_successful_run,

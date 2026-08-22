@@ -73,10 +73,18 @@ class BlogWatcherScanAgent(IngestionStageAgent):
             len(config.sources),
         )
 
-        try:
-            result = await asyncio.to_thread(
+        # The single longest bounded wait in the pipeline: `timeout_seconds` is
+        # minutes, and until 2026-08-22 not one byte reached the stream during
+        # it (`base.with_heartbeat`).
+        work = self._with_heartbeat(
+            ctx,
+            asyncio.to_thread(
                 self.deps.adapter.scan, workers=workers, timeout_seconds=timeout_seconds
-            )
+            ),
+        )
+        try:
+            async for beat in work:
+                yield beat
         except BlogBriefError as exc:
             # The client raises on nonzero exit and on timeout, and its
             # message already carries the bounded, redacted tail of the
@@ -84,6 +92,7 @@ class BlogWatcherScanAgent(IngestionStageAgent):
             self._fail_run(run_id, exc, stderr=exc.message)
             _logger.error("scan stage failed: %s", exc.message)
             raise
+        result = work.result
 
         stdout = _text_attr(result, "stdout")
         stderr = _text_attr(result, "stderr")
@@ -101,9 +110,12 @@ class BlogWatcherScanAgent(IngestionStageAgent):
             _logger.error("scan stage failed: %s", failure.message)
             raise failure
 
-        articles: list[BlogWatcherArticle] = await asyncio.to_thread(
-            self.deps.adapter.list_articles
+        read_back = self._with_heartbeat(
+            ctx, asyncio.to_thread(self.deps.adapter.list_articles)
         )
+        async for beat in read_back:
+            yield beat
+        articles: list[BlogWatcherArticle] = read_back.result
         article_ids = [article.id for article in articles]
 
         summary: dict[str, Any] = {

@@ -116,12 +116,18 @@ class ClassifyPreviewsAgent(IngestionStageAgent):
             ", ".join(self._eligible_states),
         )
 
+        # 25 sequential model calls with no event between them is exactly the
+        # silence that closed the 2026-08-22 stream (`base.with_heartbeat`):
+        # this stage took 147s and emitted nothing for 147s.
+        work = self._with_heartbeat(ctx, self._classify(run_id, article_ids))
         try:
-            result = await self._classify(run_id, article_ids)
+            async for beat in work:
+                yield beat
         except BlogBriefError as exc:
             self._fail_run(run_id, exc)
             _logger.error("classification stage failed: %s", exc.message)
             raise
+        result = work.result
 
         if self._fail_when_all_batches_fail and result.all_batches_failed:
             failure = ClassificationError(

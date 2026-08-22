@@ -92,6 +92,16 @@ booted eight workers mid-flight), stream idle timeout (a longer run succeeded
 the day before a shorter one failed), and OOM (the same workload peaks at
 284 MB against a 4 GiB allocation).
 
+One of those three is back, in a *narrower* form. What died was "the stream
+times out on total elapsed time", which a longer successful run does refute.
+What 2026-08-22 produced is evidence for a timeout on the **gap between
+events**: the client's socket closed 60.7s after the last ADK event while the
+container went on working and logging for another 91 seconds. Every stage emits
+exactly one event, at its boundary, so a 147-second `classify` is 147 seconds of
+silence. `sub_agents/base.with_heartbeat` carries the evidence, the fix, and the
+caveat that one data point still cannot separate a ~60s idle gap from a ~64s
+total-elapsed limit.
+
 Two defences, because neither is sufficient alone:
 
 1. **`RenderReportAgent` uploads the report as soon as it is written**, before
@@ -142,7 +152,7 @@ from blogbrief.errors import StateSyncError
 from blogbrief.logging_config import ensure_logging_configured, get_logger
 from blogbrief.memory_probe import RUN_START, log_memory
 from blogbrief.sub_agents import state_keys
-from blogbrief.sub_agents.base import stage_event
+from blogbrief.sub_agents.base import heartbeat_interval_seconds, stage_event, with_heartbeat
 
 _logger = get_logger("sub_agents.state_sync")
 
@@ -472,7 +482,18 @@ class PullStateAgent(_StateSyncAgent):
             ", ".join(item.object_name for item in files),
         )
 
-        summary = await asyncio.to_thread(self._pull, files)
+        # Two GCS downloads, heartbeated for the same reason `stage_event` is a
+        # free function: these stages are not `IngestionStageAgent`s, so they
+        # call `with_heartbeat` directly rather than inheriting `_with_heartbeat`.
+        work = with_heartbeat(
+            self.name,
+            ctx,
+            asyncio.to_thread(self._pull, files),
+            interval_seconds=heartbeat_interval_seconds(self.config),
+        )
+        async for beat in work:
+            yield beat
+        summary: dict[str, Any] = work.result
 
         _logger.info(
             "state pull finished: %d downloaded, %d missing (first deploy for those)",
@@ -579,10 +600,24 @@ class PushStateAgent(_StateSyncAgent):
         # (see the module docstring). `CancelledError` is a `BaseException`, so
         # the `except Exception` below would sail straight past the failure this
         # guard exists for -- it needs its own arm, and it needs to come first.
+        # `GeneratorExit` joins it now that this stage yields heartbeats: with a
+        # `yield` inside the `try`, an `aclose()` from ADK's `Aclosing` is the
+        # other way the same tear-down arrives, and it is equally worth shouting
+        # about. Both are re-raised untouched.
         push = asyncio.ensure_future(asyncio.to_thread(self._push, files))
+        # `asyncio.shield(push)` is what the heartbeat wrapper awaits, not
+        # `push` itself, so the shield still does its job: the wrapper's own
+        # `finally` cancels the *shield*, never the upload behind it.
+        work = with_heartbeat(
+            self.name,
+            ctx,
+            asyncio.shield(push),
+            interval_seconds=heartbeat_interval_seconds(self.config),
+        )
         try:
-            summary = await asyncio.shield(push)
-        except asyncio.CancelledError:
+            async for beat in work:
+                yield beat
+        except (asyncio.CancelledError, GeneratorExit):
             _logger.error(
                 "state push CANCELLED against gs://%s -- the invocation was torn "
                 "down mid-push. The upload is shielded and may still complete in "
@@ -600,6 +635,7 @@ class PushStateAgent(_StateSyncAgent):
                 exc_info=True,
             )
             raise
+        summary: dict[str, Any] = work.result
 
         _logger.info(
             "state push finished: %d uploaded, %d skipped (absent locally)",

@@ -119,18 +119,28 @@ class RenderReportAgent(IngestionStageAgent):
             # Inside the `try` so that an unusable brief fails the run rather
             # than leaving a `running` row behind (spec 15.1).
             brief = _parse_brief(state.get(state_keys.BRIEF))
-            result = await asyncio.to_thread(
-                self._render, run_id, brief, selected_ids, report_date, dict(state)
+            work = self._with_heartbeat(
+                ctx,
+                asyncio.to_thread(
+                    self._render, run_id, brief, selected_ids, report_date, dict(state)
+                ),
             )
+            async for beat in work:
+                yield beat
         except BlogBriefError as exc:
             self._fail_run(run_id, exc)
             _logger.error("report stage failed: %s", exc.message)
             raise
+        result = work.result
 
         # Before the event, not after it: everything past this point in the
         # invocation -- this yield, the stage boundary, the trailing
         # PushStateAgent -- is work that a torn-down stream can cancel.
-        await self._persist_report(result.path)
+        # Heartbeated as well: it is a GCS upload, so its duration is the
+        # network's to decide.
+        upload = self._with_heartbeat(ctx, self._persist_report(result.path))
+        async for beat in upload:
+            yield beat
 
         summary = _summarize(result)
         _logger.info(
