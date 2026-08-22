@@ -140,6 +140,7 @@ from blogbrief import constants
 from blogbrief.config import GCS, Config
 from blogbrief.errors import StateSyncError
 from blogbrief.logging_config import ensure_logging_configured, get_logger
+from blogbrief.memory_probe import RUN_START, log_memory
 from blogbrief.sub_agents import state_keys
 from blogbrief.sub_agents.base import stage_event
 
@@ -455,6 +456,14 @@ class PullStateAgent(_StateSyncAgent):
         # is what made the 2026-07-30 pull failure impossible to see -- goes
         # nowhere at all.
         ensure_logging_configured()
+
+        # Immediately after logging is configurable and before this run touches
+        # anything. In a warm container this line reports what the *previous*
+        # invocation left resident, which is the across-run leak measured
+        # directly -- and, on the OOM hypothesis, the number that predicts
+        # whether this run is one of the ones that gets killed. `memory_probe`
+        # has the 2026-08-22 warm/fresh evidence this exists to test.
+        log_memory(RUN_START)
 
         files = state_files(self.config)
         _logger.info(

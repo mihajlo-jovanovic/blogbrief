@@ -24,6 +24,7 @@ from blogbrief.errors import BlogBriefError
 from blogbrief.ingestion import runs as run_records
 from blogbrief.ingestion.dependencies import IngestionDependencies
 from blogbrief.logging_config import ensure_logging_configured, get_logger, set_run_id
+from blogbrief.memory_probe import log_memory
 from blogbrief.sub_agents import state_keys
 
 _logger = get_logger("sub_agents")
@@ -117,7 +118,17 @@ def stage_event(
     are not `IngestionStageAgent`s -- `PullStateAgent` runs *before* the
     application database exists, so it cannot inherit run bookkeeping that
     reads it -- and they still have to emit the same kind of event.
+
+    That is also why the per-stage memory probe hangs off *this* function
+    rather than off `IngestionStageAgent._event`: every deterministic stage
+    yields exactly one event and every one of them is built here, including the
+    two sync stages, and the push is precisely where the 2026-08-14 kill landed.
+    A stage boundary is the natural place to sample -- the reading is taken
+    after the stage's work and before the next stage's, so consecutive lines
+    attribute growth to the stage between them. `memory_probe` explains what
+    the numbers mean and why every run carries them.
     """
+    log_memory(author)
     return Event(
         invocation_id=ctx.invocation_id,
         author=author,
