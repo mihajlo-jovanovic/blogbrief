@@ -237,7 +237,15 @@ def test_the_final_score_is_recomputed_under_the_current_editorial_weights(
     factory = sessionmaker(bind=application_engine, expire_on_commit=False)
     technical = make_llm_config(
         tmp_path,
-        editorial={"technical_weight": 1.0, "commentary_weight": 0.0, "maximum_articles": 1},
+        editorial={
+            "technical_weight": 1.0,
+            "commentary_weight": 0.0,
+            "maximum_articles": 1,
+            # Off, for the reason the module helper gives above: this
+            # test's fixtures are pinned to `NAIVE_NOW`, so the live
+            # default made it expire once real "today" drifted a week past.
+            "max_article_age_days": 3650,
+        },
     )
     deps = IngestionDependencies(
         config=technical, adapter=FakeIngestionAdapter(), session_factory=factory
@@ -275,7 +283,12 @@ def test_the_final_score_is_recomputed_under_the_current_editorial_weights(
     # Same rows, opposite editorial split -- and the other article wins.
     commentary = make_llm_config(
         tmp_path,
-        editorial={"technical_weight": 0.0, "commentary_weight": 1.0, "maximum_articles": 1},
+        editorial={
+            "technical_weight": 0.0,
+            "commentary_weight": 1.0,
+            "maximum_articles": 1,
+            "max_article_age_days": 3650,
+        },
     )
     commentary_state = drive(
         RankSelectAgent(
