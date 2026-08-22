@@ -50,6 +50,41 @@ class IngestionDependencies:
         finally:
             session.close()
 
+    def dispose_connections(self) -> None:
+        """Return every pooled connection to the database, keeping this usable.
+
+        SQLAlchemy pools connections, so a run keeps connections open against
+        `blogbrief.db` long after the last session was closed -- for the whole
+        command locally, and for the life of the container when deployed. One
+        of them holding a lock (an open cursor, an uncommitted transaction) is
+        what makes `PRAGMA wal_checkpoint(TRUNCATE)` report BUSY and refuse to
+        fold the log in, which on 2026-08-22 cost a run its data (see
+        `sub_agents.state_sync`).
+
+        `Engine.dispose()` closes the pool and leaves the engine usable -- the
+        next session reconnects -- so this is safe to call mid-process, and
+        `PushStateAgent` calls it through `before_checkpoint` immediately before
+        it checkpoints. It is deliberately a *bound method of the dependency
+        bundle* rather than a closure over an engine: `agent_engines.create`
+        deep-copies and cloudpickles the assembled tree, and a bound method of a
+        picklable dataclass survives that where a lambda would not.
+
+        Duck-typed over the two factories that exist, and a no-op for anything
+        else (a bare `sessionmaker()` in a test, a hand-written fake): failing
+        to dispose costs a stale upload, raising here would cost the push.
+        """
+        factory = self.session_factory
+        dispose = getattr(factory, "dispose", None)
+        if callable(dispose):  # LazySessionFactory
+            dispose()
+            return
+        # `sessionmaker(bind=engine)`, which is what the CLI's shared engine
+        # arrives as. `.kw` is how a sessionmaker exposes what it was
+        # configured with; there is no narrower public accessor for its bind.
+        bind = getattr(factory, "kw", {}).get("bind")
+        if isinstance(bind, Engine):
+            bind.dispose()
+
 
 class LazySessionFactory:
     """A session factory that defers engine creation until first use.
@@ -71,14 +106,28 @@ class LazySessionFactory:
         self._database_path = database_path
         self._lock = threading.Lock()
         self._factory: sessionmaker[Session] | None = None
+        self._engine: Engine | None = None
 
     def __call__(self) -> Session:
         if self._factory is None:
             with self._lock:
                 if self._factory is None:
                     engine = create_application_engine(self._database_path)
+                    self._engine = engine
                     self._factory = sessionmaker(bind=engine, expire_on_commit=False)
         return self._factory()
+
+    def dispose(self) -> None:
+        """Close the pooled connections, keeping the factory usable.
+
+        The engine and the sessionmaker are deliberately kept: `dispose()`
+        empties the pool and the next `__call__` reconnects, which is what makes
+        this safe in a warm container where the engine outlives the run. An
+        unconnected factory has nothing to dispose of.
+        """
+        with self._lock:
+            if self._engine is not None:
+                self._engine.dispose()
 
     def __getstate__(self) -> dict[str, Any]:
         return {"_database_path": self._database_path}
@@ -87,6 +136,7 @@ class LazySessionFactory:
         self._database_path = state["_database_path"]
         self._lock = threading.Lock()
         self._factory = None
+        self._engine = None
 
     def __deepcopy__(self, memo: dict[int, Any]) -> LazySessionFactory:
         return LazySessionFactory(self._database_path)

@@ -61,8 +61,42 @@ So `_pull` deletes the destination *and* both sidecars before every download,
 and does it whether or not the object turns out to exist -- a stale local
 database on the missing-object path would otherwise be silently reused as if it
 had been pulled, which is worse than the crash. `_push` removes the sidecars
-again after a successful upload, so a container this run leaves warm is not
+again after a *verified* checkpoint, so a container this run leaves warm is not
 already carrying the trap.
+
+### A BUSY checkpoint has not done the job, and used to say it had (2026-08-22)
+
+"Best-effort" is not "assume it worked". `PRAGMA wal_checkpoint(TRUNCATE)`
+raises nothing when it cannot run; it signals through the row it returns,
+`(busy, log, checkpointed)`. `checkpoint_wal` never read that row, so it
+answered "no exception escaped" -- `True` -- for checkpoints that had folded in
+some frames or none. `_push` took that as licence to upload a stale `.db` and
+then delete the `-wal` holding the only copy of the difference.
+
+On 2026-08-22 a local run processed 63 articles, wrote 34 summaries and a
+report, logged `pushed data/blogbrief.db (8544256 bytes)` and `3 uploaded, 0
+skipped` -- and put back a byte-identical copy of a six-day-old database. The
+run is not recoverable. The reproduction, with one other connection holding an
+open read transaction, is `wal_checkpoint(TRUNCATE) -> (1, 4, 3)` while
+`checkpoint_wal` returned `True` and the `-wal` did not shrink by a byte.
+
+A checkpoint is BUSY when another connection is *holding a lock* -- an open
+read cursor, or an uncommitted write -- which measurably is not the same thing
+as another connection merely existing: an idle pooled connection checkpoints
+fine. What the pipeline reliably has at push time is the second kind. The engine
+lives to the end of the CLI command, and for the life of the container when
+deployed, and any session a stage left mid-query or mid-transaction (a cancelled
+stage thread, say) is holding exactly the lock that produces this. The fix is in
+three parts, all of them needed:
+`checkpoint_wal` reads the row and returns `False` unless `busy` is 0; `_push`
+clears the sidecars only for a database whose WAL verifiably folded in, counts
+the rest as `degraded`, and says so at ERROR rather than reporting a clean
+push; and `PushStateAgent` takes a `before_checkpoint` hook, which
+`build_root_agent` wires to `IngestionDependencies.dispose_connections`, so
+the pool is emptied before anything is checkpointed. That last part is a
+narrowing, not a guarantee: `Engine.dispose()` closes the connections the pool
+holds, and a session still checked out somewhere would survive it. Which is why
+the first two parts are the ones that stop this costing a run again.
 
 ### The report is uploaded twice, on purpose (2026-08-14)
 
@@ -136,7 +170,7 @@ from __future__ import annotations
 
 import asyncio
 import sqlite3
-from collections.abc import AsyncGenerator, Iterable
+from collections.abc import AsyncGenerator, Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
@@ -382,21 +416,78 @@ def push_report(
 def checkpoint_wal(path: Path) -> bool:
     """Fold a SQLite database's write-ahead log back into the `.db` file.
 
-    Returns whether the checkpoint ran. Best-effort by design (see the module
-    docstring): a missing file, a database in journal mode, or one another
-    process holds a write lock on all return `False` rather than raising, since
-    the alternative is failing a run that has already produced its report.
+    Returns whether the WAL was **verifiably** folded in -- which is the only
+    condition under which the caller may treat the `.db` file as complete on
+    its own, upload it alone, or delete the sidecars beside it.
+
+    `PRAGMA wal_checkpoint(TRUNCATE)` does not raise when it cannot run. It
+    reports itself through the row it returns, `(busy, log, checkpointed)`,
+    where `busy=1` means another connection held a lock and the checkpoint did
+    not complete. It may have folded in nothing, or -- as in the 2026-08-22
+    reproduction's `(1, 4, 3)` -- all but the last frames, which is the same
+    thing as far as an upload is concerned: the `.db` file is missing writes and
+    the `-wal` is the only place they exist. Until 2026-08-22 this ignored the
+    row and
+    returned `True` whenever no exception escaped, which is how a run that had
+    just written 34 summaries and a report uploaded a six-day-old database and
+    then deleted the `-wal` holding the only copy of the day's work. A
+    checkpoint is BUSY when another connection holds a lock -- an open cursor or
+    an uncommitted transaction -- and at push time the pipeline's own SQLAlchemy
+    pool is what is on the other end of the database.
+
+    Still best-effort in the sense the module docstring means -- a missing file,
+    a database that is not in WAL mode, and any `sqlite3.Error` all return
+    `False` rather than raise, because failing a run that has already produced
+    its report is worse. So `False` does not mean "an error occurred"; it means
+    "do not treat this `.db` file as carrying everything". `PushStateAgent._push`
+    is what decides how much that is worth.
     """
     if not path.is_file():
         return False
     try:
         connection = sqlite3.connect(str(path), timeout=5.0)
         try:
-            connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            row = connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
         finally:
             connection.close()
     except sqlite3.Error as exc:
         _logger.warning("could not checkpoint %s before upload: %s", path, exc)
+        return False
+    if row is None or len(row) != 3:  # pragma: no cover - SQLite always returns the row
+        _logger.warning(
+            "PRAGMA wal_checkpoint(TRUNCATE) on %s returned %r, not a "
+            "(busy, log, checkpointed) row; assuming it did not run",
+            path,
+            row,
+        )
+        return False
+    busy, log_frames, checkpointed_frames = (int(value) for value in row)
+    if busy:
+        # Reported as a failure whatever `checkpointed` says, including the case
+        # where it equals `log`: `busy` means another connection is still on
+        # this database, so the -wal is in use and may grow again the moment
+        # this returns. "All frames are in the .db right now" is not a state the
+        # caller can act on, and removing the sidecars under a live reader is
+        # the 2026-07-30 corruption all over again.
+        _logger.warning(
+            "checkpoint of %s was BUSY: %d of %d frame(s) folded in "
+            "(busy=%d log=%d checkpointed=%d). Another connection is holding a "
+            "lock on the database, so the .db file cannot be assumed to carry "
+            "everything the -wal does.",
+            path,
+            max(checkpointed_frames, 0),
+            max(log_frames, 0),
+            busy,
+            log_frames,
+            checkpointed_frames,
+        )
+        return False
+    if log_frames < 0:
+        # `(0, -1, -1)`: the database is not in WAL mode, so there is no log to
+        # fold in and no `-wal` beside it. Nothing was checkpointed, hence
+        # `False`, but nothing is at risk either -- which is why the caller
+        # looks at the sidecars rather than at this flag alone.
+        _logger.debug("%s is not in WAL mode; there was nothing to checkpoint", path)
         return False
     return True
 
@@ -569,7 +660,19 @@ class PullStateAgent(_StateSyncAgent):
 
 
 class PushStateAgent(_StateSyncAgent):
-    """Uploads the two SQLite databases and the rendered report (plan §4.2)."""
+    """Uploads the two SQLite databases and the rendered report (plan §4.2).
+
+    Takes one hook beyond the storage seam: `before_checkpoint`, run once on the
+    push thread before the first `PRAGMA wal_checkpoint`. It exists because a
+    checkpoint is BUSY exactly when another connection is open, and this stage
+    -- which is not an `IngestionStageAgent` and holds no `IngestionDependencies`
+    -- has no other way to reach the pipeline's SQLAlchemy pool. `build_root_agent`
+    injects `IngestionDependencies.dispose_connections`; a `PushStateAgent`
+    constructed without it still runs, it just checkpoints against whatever
+    connections its caller left open.
+    """
+
+    _before_checkpoint: Callable[[], None] | None = PrivateAttr(default=None)
 
     def __init__(
         self,
@@ -577,8 +680,10 @@ class PushStateAgent(_StateSyncAgent):
         config: Config,
         name: str = PUSH_AGENT_NAME,
         client: StorageClient | None = None,
+        before_checkpoint: Callable[[], None] | None = None,
     ) -> None:
         super().__init__(config=config, name=name, client=client)
+        self._before_checkpoint = before_checkpoint
 
     async def _run_async_impl(self, ctx: InvocationContext) -> AsyncGenerator[Event, None]:
         report_path = _report_path(ctx.session.state)
@@ -637,26 +742,47 @@ class PushStateAgent(_StateSyncAgent):
             raise
         summary: dict[str, Any] = work.result
 
-        _logger.info(
-            "state push finished: %d uploaded, %d skipped (absent locally)",
-            summary["uploaded"],
-            summary["skipped"],
-        )
+        degraded: list[str] = summary["degraded_files"]
+        if degraded:
+            # Not `info`, and not the word "finished": at least one object in
+            # the bucket is missing writes that exist only on local disk, and
+            # the run's own log line is the only place that can say so.
+            _logger.error(
+                "state push DEGRADED: %d uploaded, %d skipped (absent locally), "
+                "but %d file(s) may have gone up STALE because their WAL could not be "
+                "checkpointed (%s). Their -wal sidecars were left in place and "
+                "hold the missing writes; a warm container still has them.",
+                summary["uploaded"],
+                summary["skipped"],
+                summary["degraded"],
+                ", ".join(degraded),
+            )
+        else:
+            _logger.info(
+                "state push finished: %d uploaded, %d skipped (absent locally)",
+                summary["uploaded"],
+                summary["skipped"],
+            )
+        text = f"Pushed {summary['uploaded']} file(s) to gs://{self.config.gcs.bucket_name}."
+        if degraded:
+            text += (
+                f" {summary['degraded']} of them may be stale: the write-ahead log of "
+                f"{', '.join(degraded)} could not be checkpointed."
+            )
         yield stage_event(
             self.name,
             ctx,
-            text=(
-                f"Pushed {summary['uploaded']} file(s) to "
-                f"gs://{self.config.gcs.bucket_name}."
-            ),
+            text=text,
             state_delta={state_keys.STATE_PUSH: summary},
         )
 
     def _push(self, files: Iterable[_StateFile]) -> dict[str, Any]:
         """Checkpoint, then upload each file through its temp object."""
         client = self._storage()
+        self._release_connections()
         uploaded: list[str] = []
         skipped: list[str] = []
+        degraded: list[str] = []
         for item in files:
             if not item.local_path.is_file():
                 skipped.append(item.label)
@@ -664,29 +790,87 @@ class PushStateAgent(_StateSyncAgent):
                     "not uploading the %s file: %s does not exist", item.label, item.local_path
                 )
                 continue
-            if item.local_path.suffix == ".db":
-                checkpoint_wal(item.local_path)
+            folded = item.local_path.suffix == ".db" and checkpoint_wal(item.local_path)
+            # Uploaded either way, on purpose. The remote object is what *this*
+            # run pulled at its start, so a `.db` whose WAL did not fold in is
+            # still never older than what is already in the bucket -- SQLite's
+            # own automatic checkpoints may well have advanced the main file --
+            # and overwriting it therefore destroys nothing remotely. Skipping
+            # would throw away that progress for no gain. What must not happen
+            # is calling it a clean push, which is what `degraded` is for.
             self._upload_atomically(client, item)
             uploaded.append(item.label)
-            if item.local_path.suffix == ".db":
+            if item.local_path.suffix != ".db":
+                continue
+            if folded:
                 # Defence in depth against the 2026-07-30 outage. The pull is
                 # what *guarantees* a clean start (it cannot assume the run
                 # before it was well-behaved, or was even this code), but a
                 # container this run leaves warm should not be carrying the
                 # trap either. Safe here specifically because this is the last
-                # stage of the last thing the process does: the checkpoint
-                # above already folded the WAL into the `.db` file, the bytes
-                # are already in GCS, and nothing downstream writes. Deleting a
-                # `-shm` file out from under a *live* writer would be a real
-                # hazard, which is why this is here and not anywhere earlier.
+                # stage of the last thing the process does, *and* because
+                # `checkpoint_wal` confirmed the WAL is folded into the `.db`
+                # file -- the bytes are already in GCS and nothing downstream
+                # writes. Before 2026-08-22 this ran on the strength of a
+                # checkpoint that had merely not raised, which is how the only
+                # copy of a run's work came to be deleted.
                 clear_database_files(item.local_path, include_database=False)
+                continue
+            at_risk = [side for side in sidecar_paths(item.local_path) if side.is_file()]
+            if not at_risk:
+                # No checkpoint, but nothing pending either: a journal-mode or
+                # never-written database has no `-wal` to lose.
+                continue
+            degraded.append(item.label)
+            _logger.error(
+                "%s sidecars NOT cleared and %s may have gone up STALE: the "
+                "checkpoint did not complete, so %s may still hold writes that "
+                "are not in %s. The sidecars are deliberately left in place -- "
+                "they are the only copy of those writes.",
+                item.label,
+                item.local_path,
+                ", ".join(side.name for side in at_risk),
+                item.object_name,
+            )
         return {
             "bucket": self.config.gcs.bucket_name,
             "uploaded": len(uploaded),
             "uploaded_files": uploaded,
             "skipped": len(skipped),
             "skipped_files": skipped,
+            # A clean push is `degraded == 0`. Anything else means at least one
+            # object in the bucket is missing writes that are still only on
+            # local disk, which a caller reading `uploaded` alone cannot see.
+            "degraded": len(degraded),
+            "degraded_files": degraded,
         }
+
+    def _release_connections(self) -> None:
+        """Close the run's database connections before anything is checkpointed.
+
+        The whole point of the `before_checkpoint` seam: `PRAGMA
+        wal_checkpoint(TRUNCATE)` folds nothing in while another connection holds
+        a lock on the database, and the run's own engine is the connection most
+        likely to be holding one. Emptying its pool first is the difference
+        between a checkpoint that can work and one that cannot.
+
+        Called on the push thread, which is safe: SQLAlchemy's SQLite pool is
+        built with `check_same_thread=False`, so disposing it from here closes
+        the connections the stages opened in their own threads. Failures are
+        logged and stepped past -- a push that cannot dispose an engine still has
+        a report and two databases to upload, and `_push` now notices for itself
+        when a checkpoint did not run.
+        """
+        if self._before_checkpoint is None:
+            return
+        try:
+            self._before_checkpoint()
+        except Exception as exc:  # noqa: BLE001 - never fail the push over this
+            _logger.warning(
+                "could not release database connections before the checkpoint: %s: %s",
+                type(exc).__name__,
+                exc,
+            )
 
     def _upload_atomically(self, client: StorageClient, item: _StateFile) -> None:
         upload_atomically(client, item)

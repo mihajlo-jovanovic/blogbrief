@@ -10,14 +10,18 @@ own serialization of it) untouched.
 
 It is also where the stage *heartbeat* lives -- see `with_heartbeat` -- for the
 same reason `stage_event` is a free function: the two state-sync stages are not
-`IngestionStageAgent`s and still need it.
+`IngestionStageAgent`s and still need it. `HeartbeatingAgent` is the same idea
+for the one stage that is *not* ours to yield from: ADK's synthesis `LlmAgent`.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import contextvars
 import time
 from collections.abc import AsyncGenerator, Awaitable
+from contextlib import aclosing
 from datetime import UTC, datetime
 from typing import Any
 
@@ -398,6 +402,225 @@ def with_heartbeat[T](
             awaited and no event is ever yielded.
     """
     return StageWork(stage_name, ctx, awaitable, interval_seconds=interval_seconds)
+
+
+class HeartbeatingAgent(BaseAgent):
+    """Wrap one ADK agent so its silence cannot close the response stream.
+
+    `with_heartbeat`/`StageWork` cover every stage that is *ours*: a stage we
+    wrote is an async generator, so its own `yield` can put a keep-alive event
+    on the wire while it works. The synthesis stage is ADK's `LlmAgent`. Its
+    `_run_async_impl` is ADK's code, it makes the model call itself, and there
+    is no `await` of ours to wrap and no generator of ours to yield from -- so
+    it was the one stage left uncovered when the heartbeats shipped, and on the
+    successful 2026-08-22 run it spent **52.0 seconds** silent against an idle
+    ceiling bounded to (31.6s, 60.7s]. It cleared by single-digit seconds.
+
+    This closes that gap from the outside: the wrapped agent becomes this
+    agent's one sub-agent, and this agent's `_run_async_impl` drives the child's
+    own async generator by hand, interleaving heartbeats into the gaps between
+    the child's events.
+
+    ### Why the generator, and not a queue
+
+    The obvious shape is a background task draining the child into an
+    `asyncio.Queue` while the foreground yields heartbeats on `get` timeouts.
+    That shape needs a second task whose lifetime has to be managed on every
+    exit path (normal, raising, consumer cancellation, `aclose()`), it buffers
+    events for however long the queue is not drained, and an exception has to be
+    smuggled through the queue as a sentinel and re-raised. Driving
+    `agen.__anext__()` directly needs none of that: the child runs in *one*
+    task, it is suspended in exactly the place it would be suspended anyway, and
+    an exception simply propagates out of the `await`.
+
+    Three properties make the direct drive correct, and all three are
+    load-bearing:
+
+    1. **`shield`.** `asyncio.wait_for` cancels what it is given, and what it is
+       given here is a throwaway `shield` wrapper. Cancelling a pending
+       `__anext__` would leave the child's generator corrupted mid-frame.
+    2. **The *same* task across timeouts.** An async generator refuses to be
+       re-entered while an `__anext__` is outstanding
+       (`RuntimeError: already running`), so a timeout must yield a heartbeat
+       and go back to waiting on the task it already has. It must never start a
+       new one. That is the reason for `pending` living outside the loop body.
+    3. **The same `contextvars.Context` across steps.** This one is not
+       obvious, and the obvious code gets it wrong: a `Task` created the
+       ordinary way *copies* the current context, so one task per `__anext__`
+       means one context per step, and anything the child sets in one step is
+       gone by the next. ADK attaches an OpenTelemetry context on the child's
+       first step and detaches it on its last, so the naive version logs
+       "Failed to detach context ... created in a different Context" once per
+       heartbeat and orphans the `invoke_agent` span; `set_run_id` is a
+       `ContextVar` too. See `_run_async_impl`.
+
+    ### What this does *not* touch
+
+    * **Events pass through byte-identical.** Whatever the child yields --
+      `state_delta`, `actions.escalate`, `end_invocation`, `partial`, author --
+      is the object this agent yields. Nothing is copied, wrapped, or rewritten,
+      so the synthesis event still arrives authored `synthesize` and still
+      carries the `output_key` delta that `RenderReportAgent` reads.
+    * **`should_pause_invocation`** is the *parent's* check, not the child's:
+      `SequentialAgent._run_async_impl` calls `ctx.should_pause_invocation(event)`
+      on every event a sub-agent yields, and it goes on calling it on every event
+      this agent yields. The check returns False unless the event carries
+      `long_running_tool_ids` *and* function calls
+      (`agents/invocation_context.py`), which no heartbeat and no
+      `output_schema` response can, so the pause decision is unchanged. The
+      wrapper deliberately does not check it itself -- `SequentialAgent` does
+      not stop consuming a sub-agent mid-stream either, it only skips the
+      *following* sub-agents, which it still does.
+    * **Agent-state events / resumability.** Two facts settle this. First,
+      heartbeats are `partial=True`, and the `Runner` never appends a partial
+      event to the session (`runners.py`), so `populate_invocation_agent_states`
+      -- which reconstructs `agent_states` by walking *session* events -- cannot
+      see one, in principle rather than by luck. Second, this agent wraps
+      exactly one child, so the resumption granularity is unchanged: where
+      `SequentialAgent` used to record `current_sub_agent='synthesize'` it now
+      records the wrapper's name, and re-entering the wrapper re-enters the one
+      child with the same `ctx`, whose own `_load_agent_state` still reads the
+      key it always read (the child's name, which did not change). The wrapper
+      emits no agent-state events of its own -- neither do the eight
+      hand-written stages it sits beside. (`ctx.is_resumable` is False on every
+      path this project has: it needs an `App` carrying a `ResumabilityConfig`,
+      and neither `blogbrief run`'s `Runner` nor the deployed `AdkApp` sets one.)
+
+    The one thing that *is* new is a second `record_agent_invocation` span per
+    synthesis, since `BaseAgent.run_async` opens one per agent and there are now
+    two agents where there was one.
+
+    Cancellation is not intercepted: `CancelledError` and `GeneratorExit` both
+    propagate, and the `finally` only stops the child and stops waiting.
+    """
+
+    _interval_seconds: float | None = PrivateAttr(default=None)
+
+    def __init__(
+        self,
+        *,
+        child: BaseAgent,
+        name: str,
+        interval_seconds: float | None,
+    ) -> None:
+        """Adopt `child` as this agent's one sub-agent.
+
+        Args:
+            child: The agent to drive. It becomes `sub_agents[0]`, which is what
+                assigns its `parent_agent` -- an ADK agent has exactly one, so
+                the child cannot also sit directly under the root
+                `SequentialAgent`. Its `name` is what heartbeats are authored
+                after, so the wrapper's own name never leaks onto the wire.
+            name: This agent's name. Must be unique in the tree and a valid
+                Python identifier (ADK validates both).
+            interval_seconds: Seconds of silence before a heartbeat. `None`
+                disables them, and the child is then passed straight through.
+        """
+        super().__init__(name=name, sub_agents=[child])
+        self._interval_seconds = interval_seconds
+
+    @property
+    def child(self) -> BaseAgent:
+        """The wrapped agent. There is exactly one, by construction."""
+        return self.sub_agents[0]
+
+    @property
+    def interval_seconds(self) -> float | None:
+        """The configured interval, or `None` when heartbeats are disabled."""
+        return self._interval_seconds
+
+    async def _run_async_impl(self, ctx: Any) -> AsyncGenerator[Event, None]:
+        interval = self._interval_seconds
+        if interval is None:
+            async with aclosing(self.child.run_async(ctx)) as passthrough:
+                async for event in passthrough:
+                    yield event
+            return
+
+        stage_name = self.child.name
+        beats = 0
+        started = time.monotonic()
+        loop = asyncio.get_running_loop()
+        # ONE context for every step of the child, not one per step. Each
+        # `__anext__` runs in its own `Task`, and a `Task` created the ordinary
+        # way copies the current `contextvars.Context` -- so step 2 would not
+        # see what step 1 set, and a token attached in step 1 could not be
+        # detached in step 3. That breaks real things: ADK's
+        # `record_agent_invocation` attaches an OpenTelemetry context on the
+        # child's first step and detaches it on its last ("Failed to detach
+        # context: ... created in a different Context", plus an orphaned
+        # `invoke_agent` span), and `logging_config.set_run_id` -- which the
+        # synthesis `before_model` callback calls -- is a `ContextVar` too.
+        # Handing every step the *same* `Context` object restores exactly the
+        # semantics the child had when it ran inline, and is safe because the
+        # steps are strictly sequential: `Context.run` only refuses to be
+        # re-entered concurrently, and there is never more than one `pending`.
+        child_context = contextvars.copy_context()
+        async with aclosing(self.child.run_async(ctx)) as events:
+            pending: asyncio.Task[Event] | None = None
+            try:
+                while True:
+                    if pending is None:
+                        pending = loop.create_task(
+                            events.__anext__(), context=child_context
+                        )
+                    try:
+                        # `shield` so the timeout cancels *this wait*, never the
+                        # child: `wait_for` cancels what it is given, and what it
+                        # is given here is a throwaway wrapper.
+                        event = await asyncio.wait_for(asyncio.shield(pending), interval)
+                    except TimeoutError:
+                        beats += 1
+                        elapsed = time.monotonic() - started
+                        _heartbeat_logger.info(
+                            "heartbeat %d from stage %s: still working after %.1fs "
+                            "(interval=%.1fs) -- the response stream stays open",
+                            beats,
+                            stage_name,
+                            elapsed,
+                            interval,
+                        )
+                        # `pending` is deliberately left alone: re-entering
+                        # `__anext__` while one is outstanding is an error.
+                        yield heartbeat_event(
+                            stage_name, ctx, sequence=beats, elapsed_seconds=elapsed
+                        )
+                        continue
+                    except StopAsyncIteration:
+                        # The child is exhausted. Escaping this frame would
+                        # become `RuntimeError: async generator raised
+                        # StopAsyncIteration`, so it is caught here and turned
+                        # back into ordinary completion.
+                        pending = None
+                        return
+                    pending = None
+                    yield event
+            finally:
+                # Reached on every path -- the child finishing or raising, the
+                # consumer cancelling us, and `aclose()` throwing `GeneratorExit`
+                # in at a `yield`. `pending` is non-None here in exactly two
+                # cases, because every other path clears it first: the child
+                # raised (the task is done and we are propagating its exception
+                # already), or we were suspended at a heartbeat `yield` with the
+                # child still working.
+                if pending is not None and not pending.done():
+                    pending.cancel()
+                    # Awaiting the cancelled task -- rather than only cancelling
+                    # it, as `StageWork` does -- is what makes the enclosing
+                    # `aclosing` safe: `aclose()` on a generator still running
+                    # its own cancellation is a `RuntimeError`. Whatever comes
+                    # back is discarded: it must not displace the reason we are
+                    # unwinding. Only a process-level signal gets through.
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await pending
+                elif pending is not None:
+                    # Done, but possibly with an exception nobody read -- which
+                    # asyncio would report at collection time as "Task exception
+                    # was never retrieved". Reading it is deliberately NOT an
+                    # `await`: re-awaiting a failed task appends this frame to
+                    # the traceback of the very exception being propagated.
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        pending.exception()
 
 
 def utc_now() -> datetime:

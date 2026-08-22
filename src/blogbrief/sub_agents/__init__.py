@@ -30,7 +30,10 @@ outstanding, a keep-alive `<stage>_heartbeat` event every
 `processing.heartbeat_interval_seconds`. The heartbeats are inert -- ADK never
 appends them to the session -- and exist because a stage that emits nothing for
 longer than the response stream's idle tolerance gets its socket closed out
-from under it. `base.with_heartbeat` carries the evidence.
+from under it. `base.with_heartbeat` carries the evidence. The synthesis `LlmAgent` is ADK's
+code and has no `yield` of its own, so it is wrapped in a
+`base.HeartbeatingAgent` (`build_synthesize_stage`) that drives it and beats in
+the gaps.
 """
 
 from __future__ import annotations
@@ -44,7 +47,7 @@ from blogbrief.sub_agents.render_report import RenderReportAgent
 from blogbrief.sub_agents.state_sync import PullStateAgent, PushStateAgent
 from blogbrief.sub_agents.summarize import SummarizeArticlesAgent
 from blogbrief.sub_agents.sync_sources import SyncSourcesAgent
-from blogbrief.sub_agents.synthesize import build_synthesize_agent
+from blogbrief.sub_agents.synthesize import build_synthesize_agent, build_synthesize_stage
 
 __all__ = [
     "BlogWatcherScanAgent",
@@ -58,4 +61,5 @@ __all__ = [
     "SummarizeArticlesAgent",
     "SyncSourcesAgent",
     "build_synthesize_agent",
+    "build_synthesize_stage",
 ]

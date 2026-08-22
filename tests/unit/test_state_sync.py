@@ -16,6 +16,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -470,6 +472,76 @@ def test_a_failed_temp_delete_does_not_fail_the_run(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
+@contextmanager
+def a_wal_the_checkpoint_cannot_fold(path: Path) -> Iterator[sqlite3.Connection]:
+    """A WAL database whose only copy of its data is the `-wal` file.
+
+    Built the way a run builds one -- write, commit, close -- with a second
+    connection holding an open read transaction across the close, which is what
+    keeps SQLite from folding and deleting the sidecars on the way out. That
+    reader is also exactly the condition that makes
+    `PRAGMA wal_checkpoint(TRUNCATE)` report BUSY, and the 2026-08-22 data loss
+    is what happened when the push mistook BUSY for done.
+
+    The reader is yielded so a test can let go of the lock (`rollback()`) and
+    watch the same push succeed -- with the connection still open, so the `-wal`
+    is still on disk and clearing it is a real deletion rather than a no-op.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    writer = sqlite3.connect(path)
+    writer.execute("PRAGMA journal_mode=WAL")
+    writer.execute("CREATE TABLE t (v TEXT)")
+    writer.execute("INSERT INTO t VALUES ('only-in-the-wal')")
+    writer.commit()
+    # `check_same_thread=False` because `_push` runs on an `asyncio.to_thread`
+    # worker: a test that releases this lock through `before_checkpoint` does so
+    # from that thread, which is also where SQLAlchemy's pool -- configured the
+    # same way -- is disposed in a real run.
+    reader = sqlite3.connect(path, timeout=0.1, check_same_thread=False)
+    try:
+        reader.execute("BEGIN")
+        reader.execute("SELECT v FROM t").fetchall()
+        writer.close()
+        yield reader
+    finally:
+        reader.rollback()
+        reader.close()
+
+
+def surviving_sidecars(path: Path) -> list[str]:
+    return [side.name for side in sidecar_paths(path) if side.exists()]
+
+
+def test_a_busy_checkpoint_is_not_a_successful_one(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The 2026-08-22 regression test.
+
+    `PRAGMA wal_checkpoint(TRUNCATE)` raises nothing when another connection
+    holds a lock -- it says so in the row it returns, which this function
+    ignored for a month. Returning `True` here is what let `_push` upload a
+    stale database and then delete the `-wal` that held the difference.
+    """
+    database = tmp_path / "busy.db"
+    with a_wal_the_checkpoint_cannot_fold(database):
+        wal = sidecar_paths(database)[0]
+        before = wal.stat().st_size
+        with caplog.at_level(logging.WARNING, logger="blogbrief.sub_agents.state_sync"):
+            assert checkpoint_wal(database) is False
+        # ...and it really did not fold: the log is exactly as big as it was.
+        assert wal.stat().st_size == before
+
+    assert any("was BUSY" in record.getMessage() for record in caplog.records)
+
+
+def test_a_checkpoint_with_nothing_in_its_way_reports_success(tmp_path: Path) -> None:
+    """The other half of the same claim -- `False` must still mean something."""
+    database = tmp_path / "quiet.db"
+    with a_wal_the_checkpoint_cannot_fold(database) as reader:
+        reader.rollback()  # the lock goes; the connection, and the -wal, stay
+        assert checkpoint_wal(database) is True
+
+
 def test_the_wal_is_folded_into_the_db_file_before_it_is_uploaded(
     tmp_path: Path,
 ) -> None:
@@ -504,21 +576,170 @@ def test_a_push_does_not_leave_sidecars_for_the_next_run_to_trip_over(
 
     The pull is what guarantees a clean start; this is what stops the container
     this run leaves warm from carrying the trap in the first place. Safe only
-    because the push is last: the checkpoint has folded the WAL into the `.db`
-    file and the bytes are already in GCS by the time these are unlinked.
+    because the push is last *and* because the checkpoint is now known to have
+    folded the WAL into the `.db` file before the bytes went to GCS.
+
+    Written against a real WAL database since 2026-08-22: the version of this
+    test that wrote plain bytes and empty sidecars passed just as happily when
+    the checkpoint had done nothing at all, which is the bug it sat next to.
     """
     config = gcs_config(tmp_path)
-    write_databases(config)
     application = Path(config.paths.application_database)
-    for sidecar in sidecar_paths(application):
-        sidecar.write_bytes(b"")
+    Path(config.paths.blogwatcher_database).write_bytes(b"bw")
+    storage = FakeStorage()
+
+    with a_wal_the_checkpoint_cannot_fold(application) as reader:
+        reader.rollback()  # nothing is holding the log open any more
+        assert surviving_sidecars(application) == ["blogbrief.db-wal", "blogbrief.db-shm"]
+        state = drive(PushStateAgent(config=config, client=storage))
+
+    assert state[state_keys.STATE_PUSH]["uploaded"] == 2
+    assert state[state_keys.STATE_PUSH]["degraded"] == 0
+    assert surviving_sidecars(application) == []
+
+
+def test_a_busy_checkpoint_leaves_the_sidecars_exactly_where_they_are(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The deletion is only ever safe on the strength of a real checkpoint.
+
+    This is the step that turned a stale upload into permanent data loss on
+    2026-08-22: the `-wal` held every write of the run and `_push` unlinked it.
+    """
+    config = gcs_config(tmp_path)
+    application = Path(config.paths.application_database)
+    Path(config.paths.blogwatcher_database).write_bytes(b"bw")
+    storage = FakeStorage()
+
+    with a_wal_the_checkpoint_cannot_fold(application):
+        with caplog.at_level(logging.ERROR, logger="blogbrief.sub_agents.state_sync"):
+            state = drive(PushStateAgent(config=config, client=storage))
+        assert surviving_sidecars(application) == ["blogbrief.db-wal", "blogbrief.db-shm"]
+
+    # The bytes are still readable afterwards, which is the whole point.
+    restored = sqlite3.connect(application)
+    try:
+        assert restored.execute("SELECT v FROM t").fetchall() == [("only-in-the-wal",)]
+    finally:
+        restored.close()
+    assert state[state_keys.STATE_PUSH]["degraded"] == 1
+    assert any("NOT cleared" in record.getMessage() for record in caplog.records)
+
+
+def test_a_push_whose_checkpoint_is_busy_does_not_report_a_clean_run(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """`3 uploaded, 0 skipped` was the last thing the lost run ever said.
+
+    The upload still happens -- the object in the bucket is what this run
+    pulled, so overwriting it with a partially-checkpointed database destroys
+    nothing and may well carry some of the run forward -- but "uploaded" alone
+    can no longer be read as "persisted".
+    """
+    config = gcs_config(tmp_path)
+    application = Path(config.paths.application_database)
+    Path(config.paths.blogwatcher_database).write_bytes(b"bw")
+    storage = FakeStorage()
+
+    with a_wal_the_checkpoint_cannot_fold(application):
+        with caplog.at_level(logging.ERROR, logger="blogbrief.sub_agents.state_sync"):
+            state = drive(PushStateAgent(config=config, client=storage))
+
+    push = state[state_keys.STATE_PUSH]
+    assert push["uploaded"] == 2
+    assert push["skipped"] == 0
+    assert push["degraded"] == 1
+    assert push["degraded_files"] == ["application"]
+    # The blogwatcher database has no WAL of its own here, so it is not dragged
+    # into the alarm: only the file that actually lost writes is degraded.
+    assert constants.GCS_BLOGWATCHER_DATABASE_OBJECT in storage.objects
+    assert any("state push DEGRADED" in record.getMessage() for record in caplog.records)
+
+
+def test_a_clean_push_says_finished_and_reports_nothing_degraded(tmp_path: Path) -> None:
+    config = gcs_config(tmp_path)
+    write_databases(config)
     storage = FakeStorage()
 
     state = drive(PushStateAgent(config=config, client=storage))
 
+    assert state[state_keys.STATE_PUSH]["degraded"] == 0
+    assert state[state_keys.STATE_PUSH]["degraded_files"] == []
+
+
+# ---------------------------------------------------------------------------
+# The `before_checkpoint` seam (2026-08-22)
+# ---------------------------------------------------------------------------
+
+
+def test_the_push_releases_the_runs_connections_before_it_checkpoints(
+    tmp_path: Path,
+) -> None:
+    """#3 of the 2026-08-22 fix, and the only one that stops BUSY happening.
+
+    The hook stands in for `IngestionDependencies.dispose_connections`: here it
+    drops the lock this test is holding, exactly as disposing the engine drops
+    the pipeline's pooled connection. Ordering is what is under test -- if it
+    ran after the checkpoint, or not at all, the push would come out degraded.
+    """
+    config = gcs_config(tmp_path)
+    application = Path(config.paths.application_database)
+    Path(config.paths.blogwatcher_database).write_bytes(b"bw")
+    storage = FakeStorage()
+
+    with a_wal_the_checkpoint_cannot_fold(application) as reader:
+        agent = PushStateAgent(
+            config=config, client=storage, before_checkpoint=reader.rollback
+        )
+        state = drive(agent)
+        assert surviving_sidecars(application) == []
+
+    assert state[state_keys.STATE_PUSH]["degraded"] == 0
+    uploaded = tmp_path / "roundtrip.db"
+    uploaded.write_bytes(storage.objects[constants.GCS_APPLICATION_DATABASE_OBJECT])
+    restored = sqlite3.connect(uploaded)
+    try:
+        assert restored.execute("SELECT v FROM t").fetchall() == [("only-in-the-wal",)]
+    finally:
+        restored.close()
+
+
+def test_a_push_with_no_hook_injected_runs_exactly_as_before(tmp_path: Path) -> None:
+    """The seam is optional: every test above constructs the stage without it."""
+    config = gcs_config(tmp_path)
+    write_databases(config)
+    storage = FakeStorage()
+
+    state = drive(PushStateAgent(config=config, client=storage, before_checkpoint=None))
+
     assert state[state_keys.STATE_PUSH]["uploaded"] == 2
-    assert application.read_bytes() == b"database-blogbrief.db"
-    assert [sidecar for sidecar in sidecar_paths(application) if sidecar.exists()] == []
+    assert storage.names("upload") == [
+        constants.GCS_APPLICATION_DATABASE_OBJECT + constants.GCS_TEMP_OBJECT_SUFFIX,
+        constants.GCS_BLOGWATCHER_DATABASE_OBJECT + constants.GCS_TEMP_OBJECT_SUFFIX,
+    ]
+
+
+def test_a_hook_that_raises_does_not_cost_the_run_its_upload(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Releasing connections is an optimization; persisting the run is not."""
+    config = gcs_config(tmp_path)
+    write_databases(config)
+    storage = FakeStorage()
+
+    def explode() -> None:
+        raise RuntimeError("the engine is already gone")
+
+    with caplog.at_level(logging.WARNING, logger="blogbrief.sub_agents.state_sync"):
+        state = drive(
+            PushStateAgent(config=config, client=storage, before_checkpoint=explode)
+        )
+
+    assert state[state_keys.STATE_PUSH]["uploaded"] == 2
+    assert any(
+        "could not release database connections" in record.getMessage()
+        for record in caplog.records
+    )
 
 
 def test_checkpointing_a_missing_file_is_a_no_op(tmp_path: Path) -> None:
