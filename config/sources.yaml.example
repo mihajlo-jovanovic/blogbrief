@@ -75,6 +75,9 @@ processing:
   maximum_response_bytes: 5000000
   retry_count: 2
   retry_backoff_seconds: 2
+  # Seconds of stream silence before a long-running stage emits a keep-alive
+  # event (2026-08-22; see `sub_agents.base.with_heartbeat`). 0 disables them.
+  heartbeat_interval_seconds: 20
 
 llm:
   # `provider` is a label stored on every score, summary, and llm_calls row

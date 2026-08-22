@@ -110,12 +110,15 @@ class FetchExtractAgent(IngestionStageAgent):
             ", ".join(self._eligible_states),
         )
 
+        work = self._with_heartbeat(ctx, asyncio.to_thread(self._acquire, article_ids))
         try:
-            result = await asyncio.to_thread(self._acquire, article_ids)
+            async for beat in work:
+                yield beat
         except BlogBriefError as exc:
             self._fail_run(run_id, exc)
             _logger.error("content stage failed: %s", exc.message)
             raise
+        result = work.result
 
         if self._fail_when_all_unprocessable and result.looks_systemic:
             failure = ContentPipelineError(

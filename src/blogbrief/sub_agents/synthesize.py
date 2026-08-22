@@ -29,7 +29,69 @@ Three ADK mechanisms carry the weight, all verified against the installed
    duplicate article IDs. The after-callback is the only place that sees the
    raw response together with `usage_metadata`.
 
-`include_contents='none'` is set per plan §3 rule 4.
+`include_contents='none'` is set per plan §3 rule 4. That is also what keeps
+the stage heartbeats (`sub_agents.base.with_heartbeat`) out of this prompt: no
+earlier event's content reaches it, heartbeats included.
+
+### This stage now has a heartbeat too, and here is what it cost
+
+Every other stage in the pipeline is one of ours: an async generator whose own
+`yield` can put a keep-alive event on the response stream while it works. This
+one is ADK's `LlmAgent`. Its `_run_async_impl` is ADK's code, it makes the model
+call itself, and nothing of ours sits between the request going out and the
+response coming back -- so there is no `await` here to wrap and no generator of
+ours to yield from. It was, until 2026-08-22, the one uncovered stage.
+
+**The precondition for fixing it is now met.** This docstring used to decline
+the fix as "not a trade worth making before the heartbeats have shown whether an
+idle gap is the mechanism at all". They have: the gap is per-*idle-interval*,
+not per-invocation. A 60.7s gap killed the socket, a 31.61s gap survived it, so
+the threshold is bounded to (31.6s, 60.7s]; and `classify` then ran 178s under
+38 heartbeats where it had previously died. On the same successful run,
+synthesis was silent from 16:41:32.15 to 16:42:24.18 -- **52.0 seconds**. It
+cleared a ceiling of at most 60.7s by single-digit seconds. It is the next thing
+to break, and nothing about it is under our control: the brief's size is set by
+`report_word_budget` and the latency by the model.
+
+`build_synthesize_stage` is the fix. It wraps the `LlmAgent` in
+`base.HeartbeatingAgent`, which drives `llm_agent.run_async(ctx)` -- the
+child's own async generator, no queue -- and yields a `synthesize_heartbeat`
+event every `processing.heartbeat_interval_seconds` while that generator is
+between events. `HeartbeatingAgent`'s docstring has the design and the three
+properties that make driving a generator by hand correct: `shield`, never
+re-entering a pending `__anext__`, and one shared `contextvars.Context` for
+every step (without which ADK's own OpenTelemetry span cannot be detached and
+`set_run_id` stops reaching this stage's logs).
+
+The three risks this docstring named as reasons to defer were checked against
+the installed `google-adk==2.5.0`, and none of them survived contact:
+
+1. **Agent-state events.** The wrapper emits none, exactly like the eight
+   hand-written stages beside it. The `LlmAgent`'s own end-of-agent event
+   (`llm_agent.py:563-570`) passes through untouched, and heartbeats cannot
+   pollute the record because they are `partial=True` and the `Runner` never
+   appends a partial event to the session -- so
+   `InvocationContext.populate_invocation_agent_states`, which rebuilds
+   `agent_states` by walking *session* events, cannot see one.
+2. **`should_pause_invocation`.** It is the parent's check, not the child's:
+   `SequentialAgent._run_async_impl` calls it on every event a sub-agent yields,
+   and it still does -- on the same events, in the same order. It returns False
+   unless an event carries `long_running_tool_ids` *and* function calls, which
+   an `output_schema` response and a heartbeat both structurally cannot.
+3. **Resumability.** The wrapper holds exactly one child, so the granularity is
+   unchanged: `SequentialAgent` records the wrapper's name as
+   `current_sub_agent` instead of the child's, and re-entering the wrapper
+   re-enters the child with the same `ctx`, whose `_load_agent_state` still
+   reads the child's own unchanged name. It is also moot in practice --
+   `ctx.is_resumable` requires an `App` carrying a `ResumabilityConfig`, and
+   neither `blogbrief run`'s `Runner` nor the deployed `AdkApp` supplies one.
+
+What *does* change: the wrapper is a second agent, so ADK opens a second
+`record_agent_invocation` span per synthesis, and the pipeline's eighth
+sub-agent is now named `synthesize_stage`. The `LlmAgent` keeps the name
+`synthesize`, so **every event on the wire still reads exactly as it did** --
+the brief is still authored `synthesize`, and heartbeats are authored after the
+child, never after the wrapper.
 """
 
 from __future__ import annotations
@@ -60,10 +122,17 @@ from blogbrief.logging_config import get_logger, set_run_id
 from blogbrief.prompts import synthesize as synthesize_prompt
 from blogbrief.schemas import DailyBrief
 from blogbrief.sub_agents import state_keys
+from blogbrief.sub_agents.base import HeartbeatingAgent, heartbeat_interval_seconds
 
 _logger = get_logger("sub_agents.synthesize")
 
 DEFAULT_AGENT_NAME = "synthesize"
+
+#: The `HeartbeatingAgent` wrapping it, and therefore the name the pipeline's
+#: eighth sub-agent carries. Distinct from `DEFAULT_AGENT_NAME` because ADK
+#: agent names must be unique in the tree -- and it is the *inner* name that
+#: stays `synthesize`, because that is the one that reaches the wire.
+DEFAULT_STAGE_NAME = "synthesize_stage"
 
 
 class SynthesisStage:
@@ -247,6 +316,10 @@ def build_synthesize_agent(
 ) -> LlmAgent:
     """Assemble the synthesis `LlmAgent` (spec 11.14, plan §3).
 
+    Returns the bare `LlmAgent`. The pipeline uses `build_synthesize_stage`,
+    which wraps this in the heartbeat the model call cannot emit for itself --
+    see the module docstring.
+
     Args:
         deps: M3's dependency bundle. The stage needs its config and sessions.
         model: A model string or `BaseLlm`, overriding `llm.synthesis_model`.
@@ -285,6 +358,51 @@ def build_synthesize_agent(
         before_model_callback=stage.before_model,
         after_model_callback=stage.after_model,
         generate_content_config=_generate_config(deps.config),
+    )
+
+
+def build_synthesize_stage(
+    *,
+    deps: IngestionDependencies,
+    name: str = DEFAULT_STAGE_NAME,
+    agent_name: str = DEFAULT_AGENT_NAME,
+    model: str | BaseLlm | None = None,
+    word_budget: int | None = None,
+    interval_seconds: float | None = None,
+) -> HeartbeatingAgent:
+    """`build_synthesize_agent`, plus the keep-alive the model call cannot emit.
+
+    This is what `agent.py` puts in the pipeline; `build_synthesize_agent` is
+    the `LlmAgent` on its own, which is what the stage's own tests drive and
+    what anyone reaching for `output_schema` or `generate_content_config`
+    wants. Two builders rather than one because the wrapper is a transport
+    concern -- it has nothing to say about synthesis -- and because an
+    `LlmAgent` may be adopted as a sub-agent exactly once, so a test that wants
+    the bare agent has to be handed a fresh one rather than reaching inside an
+    assembled tree.
+
+    Args:
+        deps: As `build_synthesize_agent`. Also supplies the default interval.
+        name: The wrapper's name, and so the pipeline stage's name.
+        agent_name: The wrapped `LlmAgent`'s name. This is the one that reaches
+            the wire, as the brief event's author and as the stem of
+            `synthesize_heartbeat`, so it is left alone by default.
+        model: As `build_synthesize_agent`.
+        word_budget: As `build_synthesize_agent`.
+        interval_seconds: Overrides `processing.heartbeat_interval_seconds`.
+            `None` means "use the configured value" (which is itself allowed to
+            be 0, i.e. heartbeats off); tests pass a small number.
+    """
+    return HeartbeatingAgent(
+        name=name,
+        child=build_synthesize_agent(
+            deps=deps, name=agent_name, model=model, word_budget=word_budget
+        ),
+        interval_seconds=(
+            heartbeat_interval_seconds(deps.config)
+            if interval_seconds is None
+            else interval_seconds
+        ),
     )
 
 
@@ -387,4 +505,10 @@ def _coerce_id_list(value: object) -> list[str] | None:
     return None
 
 
-__all__ = ["DEFAULT_AGENT_NAME", "SynthesisStage", "build_synthesize_agent"]
+__all__ = [
+    "DEFAULT_AGENT_NAME",
+    "DEFAULT_STAGE_NAME",
+    "SynthesisStage",
+    "build_synthesize_agent",
+    "build_synthesize_stage",
+]

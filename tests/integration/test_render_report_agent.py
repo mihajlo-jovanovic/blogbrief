@@ -47,6 +47,7 @@ from blogbrief.sub_agents import state_keys
 from blogbrief.sub_agents.render_report import RenderReportAgent
 from tests.conftest import make_config
 from tests.llm_helpers import summarize_article
+from tests.storage_helpers import FakeStorage
 
 APP_NAME = "blogbrief_m6_render"
 USER_ID = "test-user"
@@ -288,8 +289,9 @@ class Harness:
             return list(session.scalars(select(ReportItemRow)).all())
 
 
-@pytest.fixture
-def harness(tmp_path: Path, application_engine: Engine) -> Harness:
+def build_harness(
+    tmp_path: Path, application_engine: Engine, **config_overrides: Any
+) -> Harness:
     reports = tmp_path / "reports"
     config = make_config(
         tmp_path,
@@ -298,6 +300,7 @@ def harness(tmp_path: Path, application_engine: Engine) -> Harness:
             {"id": "other", "name": "Other Blog", "url": "https://other.example.test/"},
         ],
         editorial={"minimum_relevance": 0.55, "minimum_final_score": 0.58},
+        **config_overrides,
     )
     factory = sessionmaker(bind=application_engine, expire_on_commit=False)
     return Harness(
@@ -307,6 +310,19 @@ def harness(tmp_path: Path, application_engine: Engine) -> Harness:
         ),
         session_factory=factory,
         reports_directory=reports,
+    )
+
+
+@pytest.fixture
+def harness(tmp_path: Path, application_engine: Engine) -> Harness:
+    return build_harness(tmp_path, application_engine)
+
+
+@pytest.fixture
+def gcs_harness(tmp_path: Path, application_engine: Engine) -> Harness:
+    """`harness` with a bucket configured, so the stage persists as it renders."""
+    return build_harness(
+        tmp_path, application_engine, gcs={"bucket": "blogbrief-state", "prefix": "p"}
     )
 
 
@@ -702,3 +718,98 @@ def test_selected_articles_without_a_brief_refuse_to_render(harness: Harness) ->
 def test_the_stage_refuses_to_run_without_a_run_id(harness: Harness) -> None:
     with pytest.raises(Exception, match="run_id"):
         drive(harness.agent(), initial_state={}, session_id="no-run-id")
+
+
+# ---------------------------------------------------------------------------
+# Persisting the report as it is written (2026-08-14)
+# ---------------------------------------------------------------------------
+
+
+def test_the_report_reaches_gcs_without_the_push_stage(gcs_harness: Harness) -> None:
+    """The regression test for 2026-08-14.
+
+    Two runs that day rendered a brief and then lost it: the invocation's
+    stream was torn down, `PushStateAgent` never completed, and the report died
+    in the container's `/tmp`. This drives the render stage *alone* -- no push
+    stage in the pipeline at all -- and the report must still be in the bucket.
+    """
+    run_id = gcs_harness.start_run()
+    ids = gcs_harness.seed_articles(run_id)
+    storage = FakeStorage()
+
+    state = drive(
+        gcs_harness.agent(storage_client=storage),
+        initial_state=base_state(run_id, ids),
+        session_id="persists-early",
+    )
+
+    written = Path(state[state_keys.REPORT_PATH])
+    assert storage.objects[f"p/reports/{written.name}"] == written.read_bytes()
+
+
+def test_the_report_is_persisted_before_the_stage_yields_its_event(
+    gcs_harness: Harness,
+) -> None:
+    """Ordering is the whole point: after the yield is already too late.
+
+    Everything past the yield -- the stage boundary, the trailing push -- is
+    work a cancelled generator never performs.
+    """
+    run_id = gcs_harness.start_run()
+    ids = gcs_harness.seed_articles(run_id)
+    uploaded_before_event: list[bool] = []
+    storage = FakeStorage()
+
+    async def run() -> None:
+        agent = gcs_harness.agent(storage_client=storage)
+        runner = InMemoryRunner(agent=agent, app_name=APP_NAME)
+        await runner.session_service.create_session(
+            app_name=APP_NAME,
+            user_id=USER_ID,
+            session_id="ordering",
+            state=base_state(run_id, ids),
+        )
+        message = genai_types.Content(role="user", parts=[genai_types.Part(text="render")])
+        async for _event in runner.run_async(
+            user_id=USER_ID, session_id="ordering", new_message=message
+        ):
+            uploaded_before_event.append(bool(storage.names("copy")))
+
+    asyncio.run(run())
+
+    assert uploaded_before_event and all(uploaded_before_event)
+
+
+def test_a_failed_early_upload_does_not_throw_away_the_brief(
+    gcs_harness: Harness,
+) -> None:
+    """The report is on disk and the push stage will retry, so the run stands."""
+    run_id = gcs_harness.start_run()
+    ids = gcs_harness.seed_articles(run_id)
+    storage = FakeStorage(fail_upload_of="reports/")
+
+    state = drive(
+        gcs_harness.agent(storage_client=storage),
+        initial_state=base_state(run_id, ids),
+        session_id="upload-fails",
+    )
+
+    assert Path(state[state_keys.REPORT_PATH]).is_file()
+    assert state[state_keys.REPORT]["articles"] == len(ids)
+    with gcs_harness.session_factory() as session:
+        assert get_run(session, run_id).status == constants.RUN_STATUS_SUCCEEDED
+
+
+def test_local_mode_never_touches_storage(harness: Harness) -> None:
+    """No bucket configured means no upload attempted, as with the sync stages."""
+    run_id = harness.start_run()
+    ids = harness.seed_articles(run_id)
+    storage = FakeStorage()
+
+    drive(
+        harness.agent(storage_client=storage),
+        initial_state=base_state(run_id, ids),
+        session_id="local-mode",
+    )
+
+    assert storage.calls == []

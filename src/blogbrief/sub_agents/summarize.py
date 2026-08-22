@@ -101,12 +101,15 @@ class SummarizeArticlesAgent(IngestionStageAgent):
             self.deps.config.processing.summarization_concurrency,
         )
 
+        work = self._with_heartbeat(ctx, self._summarize(run_id, article_ids))
         try:
-            result = await self._summarize(run_id, article_ids)
+            async for beat in work:
+                yield beat
         except BlogBriefError as exc:
             self._fail_run(run_id, exc)
             _logger.error("summarization stage failed: %s", exc.message)
             raise
+        result = work.result
 
         if self._fail_when_all_failed and result.all_failed:
             failure = SummarizationError(

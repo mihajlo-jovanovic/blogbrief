@@ -94,12 +94,17 @@ class RankSelectAgent(IngestionStageAgent):
             report_date.isoformat(),
         )
 
+        work = self._with_heartbeat(
+            ctx, asyncio.to_thread(self._select, run_id, force, report_date)
+        )
         try:
-            outcome = await asyncio.to_thread(self._select, run_id, force, report_date)
+            async for beat in work:
+                yield beat
         except BlogBriefError as exc:
             self._fail_run(run_id, exc)
             _logger.error("selection stage failed: %s", exc.message)
             raise
+        outcome = work.result
 
         summary = _summarize(outcome)
         _logger.info(

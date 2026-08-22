@@ -12,7 +12,8 @@ sketches the sequence; this is that sketch, with the stages that exist:
     FetchExtractAgent         spec 11.6-11.10             -> fetched_ids
     SummarizeArticlesAgent    spec 11.11 per-article      -> summary_ids
     RankSelectAgent           spec 11.12-11.13            -> selected_ids
-    synthesize (LlmAgent)     spec 11.14 one call         -> brief
+    synthesize_stage          spec 11.14 one call         -> brief
+      -> synthesize           the `LlmAgent`; the wrapper is its heartbeat
     RenderReportAgent         spec 11.15 Jinja2 + write   -> report_path
     PushStateAgent            local SQLite + report -> GCS (deployed only)
 
@@ -25,7 +26,13 @@ request-scoped Agent Engine container, which has neither":
 
 - **`PullStateAgent` / `PushStateAgent`** (plan §4.2) are constructed only when
   `gcs.bucket` is configured. Not gated at runtime -- *absent*, so a local run
-  never imports `google.cloud.storage` and never looks for credentials.
+  never imports `google.cloud.storage` and never looks for credentials. The
+  push is also handed `deps.dispose_connections` as its `before_checkpoint`
+  hook: it is not an ingestion stage and holds no dependency bundle of its own,
+  and a checkpoint taken while the pipeline's connections still hold a lock on
+  the database folds nothing in (`state_sync`, 2026-08-22). Assembly is the
+  seam because both paths go through here -- a local `blogbrief run` against a
+  configured bucket has exactly the same live pool as the deployed container.
 - **`SyncSourcesAgent`** (plan §3) is constructed only when `sync_sources=True`,
   which the deployed entrypoint passes and `blogbrief run` does not: the CLI
   already reconciles before it drives the pipeline, and doing it twice would
@@ -71,7 +78,7 @@ from blogbrief.sub_agents.render_report import RenderReportAgent
 from blogbrief.sub_agents.state_sync import PullStateAgent, PushStateAgent, StorageClient
 from blogbrief.sub_agents.summarize import SummarizeArticlesAgent
 from blogbrief.sub_agents.sync_sources import SyncSourcesAgent
-from blogbrief.sub_agents.synthesize import build_synthesize_agent
+from blogbrief.sub_agents.synthesize import build_synthesize_stage
 
 DEFAULT_AGENT_NAME = "blogbrief"
 
@@ -165,13 +172,35 @@ def build_root_agent(
             # which report is replaced. Disagreeing dates would make a same-day
             # rerun demote its own report (see `scoring.selection`).
             RankSelectAgent(deps=deps, force=force, report_date=report_date),
-            build_synthesize_agent(deps=deps, model=synthesis_model or model),
-            RenderReportAgent(deps=deps, report_date=report_date),
+            # The one stage that is ADK's code rather than ours, and so the
+            # one that cannot yield its own keep-alive: `build_synthesize_stage`
+            # wraps the `LlmAgent` in the pump that can (`synthesize.py`,
+            # 2026-08-22). The sub-agent is `synthesize_stage`; the events it
+            # passes through are still authored `synthesize`.
+            build_synthesize_stage(deps=deps, model=synthesis_model or model),
+            # Given the storage seam so it can persist the report the moment it
+            # is written, rather than leaving the run's one irreplaceable
+            # artifact to the trailing push (state_sync docstring, 2026-08-14).
+            RenderReportAgent(
+                deps=deps, report_date=report_date, storage_client=storage_client
+            ),
         ]
     )
 
     if config.gcs.enabled:
-        stages.append(PushStateAgent(config=config, client=storage_client))
+        stages.append(
+            PushStateAgent(
+                config=config,
+                client=storage_client,
+                # The push checkpoints the databases it is about to upload, and
+                # a checkpoint folds nothing in while any other connection is
+                # open -- which the pipeline's own SQLAlchemy pool is, right up
+                # to the end of the run. This is the only place that holds both
+                # the push stage and the dependency bundle, so it is where the
+                # two are introduced (see `state_sync`, 2026-08-22).
+                before_checkpoint=deps.dispose_connections,
+            )
+        )
 
     return _sequential_agent(name=name, sub_agents=stages)
 

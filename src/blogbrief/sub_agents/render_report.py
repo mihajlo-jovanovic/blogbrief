@@ -14,6 +14,15 @@ ordering matters for M7: `PushStateAgent` uploads the SQLite files after this
 stage, so the run must already be closed out when it does. `finalize_run=False`
 turns it off for a caller that would rather close the run itself.
 
+**Why this stage also uploads.** Since 2026-08-14 it pushes the rendered report
+to GCS itself, before yielding its event, when a bucket is configured. The
+trailing `PushStateAgent` still uploads everything including the report, but
+the serving container is being killed mid-invocation and everything past this
+`yield` is cancellable -- and the brief, unlike the databases, cannot be
+reproduced without paying for the LLM stages again. Root cause is still open
+with Google; `state_sync`'s module docstring has the incident and the
+hypotheses that have already died.
+
 Reads `state["brief"]` (a dict -- ADK's `output_key` writes
 `model_dump(exclude_none=True)`, not the model) and `state["selected_ids"]`,
 falling back to `state["summary_ids"]` so the stage can be driven on its own.
@@ -41,8 +50,9 @@ from blogbrief.logging_config import get_logger
 from blogbrief.report import render as report_render
 from blogbrief.report.render import Report, ReportCounts
 from blogbrief.schemas import DailyBrief
-from blogbrief.sub_agents import state_keys
+from blogbrief.sub_agents import state_keys, state_sync
 from blogbrief.sub_agents.base import IngestionStageAgent, utc_now
+from blogbrief.sub_agents.state_sync import StorageClient
 
 _logger = get_logger("sub_agents.render_report")
 
@@ -61,6 +71,7 @@ class RenderReportAgent(IngestionStageAgent):
     _report_date: date | None = PrivateAttr(default=None)
     _reports_directory: str | None = PrivateAttr(default=None)
     _finalize_run: bool = PrivateAttr(default=True)
+    _storage_client: StorageClient | None = PrivateAttr(default=None)
 
     def __init__(
         self,
@@ -70,6 +81,7 @@ class RenderReportAgent(IngestionStageAgent):
         report_date: date | None = None,
         reports_directory: str | None = None,
         finalize_run: bool = True,
+        storage_client: StorageClient | None = None,
     ) -> None:
         """
         Args:
@@ -79,11 +91,15 @@ class RenderReportAgent(IngestionStageAgent):
             reports_directory: Overrides `paths.reports_directory`.
             finalize_run: Mark the run `succeeded` (spec 11.15 step 6). Off for
                 a caller that closes the run itself.
+            storage_client: The GCS seam, mirroring the sync stages'. Used only
+                when `gcs.bucket` is configured, and only to persist the report
+                the moment it is written (see `_persist_report`).
         """
         super().__init__(deps=deps, name=name)
         self._report_date = report_date
         self._reports_directory = reports_directory
         self._finalize_run = finalize_run
+        self._storage_client = storage_client
 
     async def _run_async_impl(self, ctx: InvocationContext) -> AsyncGenerator[Event, None]:
         state = ctx.session.state
@@ -103,13 +119,28 @@ class RenderReportAgent(IngestionStageAgent):
             # Inside the `try` so that an unusable brief fails the run rather
             # than leaving a `running` row behind (spec 15.1).
             brief = _parse_brief(state.get(state_keys.BRIEF))
-            result = await asyncio.to_thread(
-                self._render, run_id, brief, selected_ids, report_date, dict(state)
+            work = self._with_heartbeat(
+                ctx,
+                asyncio.to_thread(
+                    self._render, run_id, brief, selected_ids, report_date, dict(state)
+                ),
             )
+            async for beat in work:
+                yield beat
         except BlogBriefError as exc:
             self._fail_run(run_id, exc)
             _logger.error("report stage failed: %s", exc.message)
             raise
+        result = work.result
+
+        # Before the event, not after it: everything past this point in the
+        # invocation -- this yield, the stage boundary, the trailing
+        # PushStateAgent -- is work that a torn-down stream can cancel.
+        # Heartbeated as well: it is a GCS upload, so its duration is the
+        # network's to decide.
+        upload = self._with_heartbeat(ctx, self._persist_report(result.path))
+        async for beat in upload:
+            yield beat
 
         summary = _summarize(result)
         _logger.info(
@@ -131,6 +162,51 @@ class RenderReportAgent(IngestionStageAgent):
                 state_keys.REPORT: summary,
             },
         )
+
+    async def _persist_report(self, report_path: Path) -> None:
+        """Upload the report to GCS now, while the invocation is certainly live.
+
+        Absent entirely in local mode, on the same principle as the sync stages
+        (see `state_sync`'s module docstring): no bucket configured means no
+        upload, no client, no credentials.
+
+        A failure here is logged and stepped past rather than raised. The report
+        is on local disk and `PushStateAgent` will try again, so failing the run
+        would discard a finished brief over a retryable upload. Cancellation is
+        re-raised: that is the invocation ending, not an upload problem, and it
+        is the 2026-08-14 signature worth shouting about.
+        """
+        if not self.deps.config.gcs.enabled:
+            return
+        try:
+            object_name = await asyncio.shield(
+                asyncio.to_thread(
+                    state_sync.push_report,
+                    self.deps.config,
+                    report_path,
+                    client=self._storage_client,
+                )
+            )
+        except asyncio.CancelledError:
+            _logger.error(
+                "report upload CANCELLED -- the invocation was torn down between "
+                "writing %s and persisting it. The upload is shielded and may "
+                "still complete in its thread, but nothing here will observe it: "
+                "check gs://%s before assuming the brief is lost.",
+                report_path,
+                self.deps.config.gcs.bucket_name,
+                exc_info=True,
+            )
+            raise
+        except Exception:
+            _logger.warning(
+                "could not persist %s to GCS from the report stage; leaving it "
+                "for the push stage to retry",
+                report_path,
+                exc_info=True,
+            )
+            return
+        _logger.info("report persisted: %s -> %s", report_path, object_name)
 
     def _render(
         self,
